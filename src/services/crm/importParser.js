@@ -377,22 +377,22 @@ function parseSheet(xml, strings, limits) {
   return rows;
 }
 
+function workbookXmlBody(xml) {
+  return xml?.replace(/(<\/?)[A-Za-z_][\w.-]*:([A-Za-z_][\w.-]*)(?=[\s/>])/g, '$1$2');
+}
+
 function sheetNames(workbookXml, relsXml) {
-  const rels = new Map();
-  for (const match of relsXml.matchAll(/Id="([^"]+)"[^>]*Target="([^"]+)"/g)) rels.set(match[1], match[2]);
-  const sheets = [];
-  for (const match of workbookXml.matchAll(/<sheet\b[^>]*name="([^"]+)"[^>]*r:id="([^"]+)"[^>]*\/?>/g)) {
-    const target = rels.get(match[2]) || '';
+  const attributes = (tag) => Object.fromEntries([...tag.matchAll(/([\w:-]+)="([^"]*)"/g)]
+    .map((match) => [match[1], decodeXml(match[2])]));
+  const rels = new Map([...workbookXmlBody(relsXml).matchAll(/<Relationship\b[^>]*>/g)]
+    .map(([tag]) => attributes(tag)).map(({ Id, Target }) => [Id, Target]));
+  return [...workbookXmlBody(workbookXml).matchAll(/<sheet\b[^>]*>/g)].flatMap(([tag]) => {
+    const sheet = attributes(tag);
+    const target = rels.get(sheet['r:id']);
+    if (!sheet.name || !target) return [];
     const path = target.startsWith('/') ? target.slice(1) : `xl/${target.replace(/^\.\.\//, '')}`;
-    sheets.push({ name: decodeXml(match[1]), path });
-  }
-  if (!sheets.length) {
-    for (const match of workbookXml.matchAll(/<sheet\b[^>]*r:id="([^"]+)"[^>]*name="([^"]+)"[^>]*\/?>/g)) {
-      const target = rels.get(match[1]) || '';
-      sheets.push({ name: decodeXml(match[2]), path: `xl/${target}` });
-    }
-  }
-  return sheets;
+    return [{ name: sheet.name, path }];
+  });
 }
 
 function parseXlsx(buffer, options = {}) {
@@ -416,7 +416,7 @@ function parseXlsx(buffer, options = {}) {
     error.code = 'TOO_MANY_SHEETS';
     throw error;
   }
-  const strings = sharedStrings(files.get('xl/sharedStrings.xml'));
+  const strings = sharedStrings(workbookXmlBody(files.get('xl/sharedStrings.xml')));
   const selected = options.sheetName ? sheets.filter((sheet) => sheet.name === options.sheetName) : sheets.slice(0, 1);
   if (!selected.length) {
     const error = new Error('The selected sheet was not found.');
@@ -432,7 +432,7 @@ function parseXlsx(buffer, options = {}) {
       error.code = 'MALFORMED_ARCHIVE';
       throw error;
     }
-    const rows = parseSheet(xml, strings, limits);
+    const rows = parseSheet(workbookXmlBody(xml), strings, limits);
     const headerRow = Math.max(1, Number(options.headerRow || 1));
     const header = rows.find((row) => row.row_number === headerRow) || rows[0];
     described.push({ name: sheet.name, headers: header?.cells || [], header_row: header?.row_number || 1 });

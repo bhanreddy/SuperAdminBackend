@@ -65,6 +65,12 @@ const CRM_MIGRATIONS = [
     database: 'CRM_DATABASE_URL',
     dependsOn: ['20_field_visits'],
   },
+  {
+    id: '36_schoolims_territory',
+    file: '36_schoolims_territory.sql',
+    database: 'CRM_DATABASE_URL',
+    dependsOn: ['21_field_day_plan'],
+  },
 ];
 
 function orderedCrmMigrations() {

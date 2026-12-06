@@ -4,6 +4,7 @@ require('node:dns').setDefaultResultOrder('ipv4first');
 
 const config = require('./config/env');
 const { createApp } = require('./app');
+const { startTerritoryRouter, stopTerritoryRouter } = require('./services/crm/territoryRouter');
 const { startCrmAutomationWorker } = require('./services/crmAutomation');
 const { startImportWorker, stopImportWorker } = require('./services/crm/importWorker');
 const sql = require('./config/db');
@@ -26,6 +27,7 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`   Health check: http://localhost:${PORT}/  or  /health`);
   console.log(`   API prefix:   http://localhost:${PORT}/api/super-admin/`);
   console.log(`   Medical API:  http://localhost:${PORT}/api/v1/medical/\n`);
+  startTerritoryRouter();
   notificationWorker.start();
   startCrmAutomationWorker();
   startImportWorker();
@@ -38,6 +40,7 @@ app.listen(PORT, '0.0.0.0', () => {
 });
 
 process.on('SIGTERM', () => {
+  stopTerritoryRouter();
   void notificationWorker.stop();
   stopImportWorker();
   stopSchoolPackageWorker();

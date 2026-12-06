@@ -147,6 +147,7 @@ superAdmin.use('/rbac', rbacRouter);
 
 // Field visits are used by sales executives, not only founders.
 superAdmin.use('/field', fieldVisitRouter);
+superAdmin.use('/territory', require('./superadmin/crmTerritoryRoutes'));
 
 // Daily role-based workspaces (Executive, Manager, Founder)
 superAdmin.use('/workspace', workspaceRouter);

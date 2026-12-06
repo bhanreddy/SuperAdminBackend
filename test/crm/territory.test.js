@@ -1,0 +1,266 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { randomUUID } = require('node:crypto');
+const jwt = require('jsonwebtoken');
+const { createServer } = require('node:http');
+const postgres = require('postgres');
+const { PGlite } = require('@electric-sql/pglite');
+const { PGLiteSocketServer } = require('@electric-sql/pglite-socket');
+
+const ROOT = process.env.SCHOOLIMS_TERRITORY_SOURCE_DIR;
+const IDS = {
+  operator: '11111111-1111-4111-8111-111111111111',
+  Arun: '22222222-2222-4222-8222-222222222222',
+  Naveen: '33333333-3333-4333-8333-333333333333',
+  Kiran: '44444444-4444-4444-8444-444444444444',
+};
+
+test('territory routing includes every leg, with a pending leg for a missing pin', async () => {
+  const { budgetEstimate, fullTankMileage, routeInputs, routeLegs, valhallaLeg } = require('../../src/services/crm/territoryTrips');
+  const base = { lat: 16.87, lng: 77.62 };
+  const stops = [
+    { id:'one', school_name:'Campus A', lat:16.88, lng:77.63, pin_state:'VERIFIED' },
+    { id:'two', school_name:'Campus B', lat:16.89, lng:77.64, pin_state:'VERIFIED' },
+  ];
+  const legs = await routeLegs(routeInputs(stops,base),'MOTORCYCLE',async (from,to) => ({
+    meters:from.label==='Maddur'?20000:30000,seconds:600,
+  }));
+  assert.deepEqual(legs.map((leg)=>[leg.from,leg.to]), [['Maddur','Campus A'],['Campus A','Campus B'],['Campus B','Maddur']]);
+  const meters = legs.reduce((total,leg)=>total+leg.meters,0);
+  assert.deepEqual(budgetEstimate(meters,'MOTORCYCLE',{
+    motorcycle_kmpl:40,fuel_rate:117.07,field_allowance:0,per_stop_allowance:0,per_km_allowance:0,monthly_allowance:0,
+  }),{liters:2,fuel:234.14,total:234.14});
+  assert.equal(budgetEstimate(null,'MOTORCYCLE',{}),null);
+  const provisional = routeInputs([{ ...stops[0],pin_state:'CANDIDATE' }],base);
+  assert.equal(provisional[1].approximate,true);
+  assert.equal(provisional[1].lat,stops[0].lat);
+  const candidate = routeInputs([{ ...stops[0],pin_state:'UNVERIFIED' }],base);
+  assert.deepEqual(await valhallaLeg(candidate[0],candidate[1],'MOTORCYCLE'),{reason:'PIN_REQUIRED'});
+  const savedUrl=process.env.VALHALLA_URL;
+  process.env.VALHALLA_URL='https://private-router.example/';
+  try {
+    assert.deepEqual(await valhallaLeg(base,stops[0],'CAR',async()=>({ok:false})),{reason:'ROAD_ROUTE_UNAVAILABLE'});
+  } finally {
+    if (savedUrl) process.env.VALHALLA_URL=savedUrl;
+    else delete process.env.VALHALLA_URL;
+  }
+  assert.deepEqual(fullTankMileage([
+    {odometer:'100',liters:'8',full_tank:true},
+    {odometer:'140',liters:'2',full_tank:false},
+    {odometer:'300',liters:'3',full_tank:true},
+    {odometer:'350',liters:'1.5',full_tank:false},
+  ]),{intervals:1,km:200,liters:5,kmpl:40});
+});
+
+async function database(t) {
+  const db = new PGlite();
+  const server = new PGLiteSocketServer({ db, host:'127.0.0.1',port:0,maxConnections:15 });
+  await server.start();
+  const url = `postgres://postgres:postgres@127.0.0.1:${server.server.address().port}/postgres`;
+  const sql = postgres(url,{max:1,ssl:false,onnotice:()=>{}});
+  t.after(async()=>{ await sql.end({timeout:2}); await server.stop(); await db.close(); });
+  return { url,sql };
+}
+
+function syntheticSource() {
+  const { normalizeSchool }=require('../../src/services/crm/normalization');
+  const labels=['Arun','Naveen','Kiran'];
+  const schools=labels.map((rep,index)=>{
+    const name=`Field School ${index}`;
+    const mobile=index===0?'+919876543210':null;
+    const normalized={ ...normalizeSchool({name,country:'IN',state:'Telangana',district:'Narayanpet',mandal:'Maddur',
+      udise:`3625000000${index}`,phone:mobile }),contacts:[] };
+    return {source_id:`NS-3625000000${index}`,rep,name,district:'Narayanpet',mandal:'Maddur',locality:'Maddur',
+      cluster:'Maddur–Kosgi',priority:index===0?'A':'B',score:90-index,mobile,data:{},normalized};
+  });
+  return {schools,coverage:[],schedule:schools.map((row)=>({source_label:row.rep,week:1,weekday:0,hub:'Maddur',
+    targets:[row.source_id],notes:'Draft'})),counts:{Arun:1,Naveen:1,Kiran:1,priority_a:1,reference:0,coverage:0,field:3,office:0},matchesBaseline:false,
+  budget:{reserve:.1,fuel_rate:117.07,motorcycle_kmpl:40,car_kmpl:15}};
+}
+
+function fullSource() {
+  const { readSources, SOURCE_FIELDS }=require('../../src/services/crm/territorySource');
+  const files={master:'Master.csv',coverage:'Coverage.csv',workbook:'Sales_Intelligence.xlsx'};
+  return readSources(Object.fromEntries(SOURCE_FIELDS.map((key)=>[key,
+    readFileSync(join(ROOT,`NexSyrus_SchoolIMS_${files[key]||key+'.csv'}`))])));
+}
+
+test('territory import, private HTTP access, visit replay, route release and assignment transfer', {timeout:90000}, async (t) => {
+  const crm = await database(t);
+  const directory = await database(t);
+  const secret='territory-local-test-secret-with-enough-bytes';
+  Object.assign(process.env,{
+    SCHOOL_DATABASE_URL:directory.url, CRM_DATABASE_URL:crm.url,
+    SCHOOL_SUPABASE_URL:'http://127.0.0.1:9',SCHOOL_SUPABASE_ANON_KEY:'test-anon',
+    SCHOOL_SUPABASE_SERVICE_ROLE_KEY:'test-service',SCHOOL_SUPABASE_JWT_SECRET:secret,
+    SUPERADMIN_JWT_SECRET:secret, ALLOWED_ORIGINS:'*',
+  });
+  await crm.sql.unsafe('CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN;');
+  const { applyCrmMigrations } = require('../../src/db/applyCrmMigrations');
+  await applyCrmMigrations(crm.url);
+  await directory.sql.unsafe(`
+    CREATE TABLE internal_users(id uuid PRIMARY KEY,auth_user_id uuid,employee_id text,full_name text,email text,phone text,
+      role text,status text,manager_id uuid,territory text,token_version int DEFAULT 0,updated_at timestamptz DEFAULT now());
+    CREATE TABLE internal_user_permission_overrides(user_id uuid,permission text,effect text);
+    CREATE TABLE internal_user_schools(user_id uuid,school_id int);
+    CREATE TABLE founders(id uuid PRIMARY KEY,user_id uuid,is_active boolean,full_name text,email text);
+  `);
+  for (const [name,id] of Object.entries(IDS)) {
+    await directory.sql`INSERT INTO internal_users(id,full_name,email,role,status) VALUES (${id},${name},${name+'@example.test'},'SUPER_ADMIN','ACTIVE')`;
+  }
+  // Even a previous broad override is filtered after account scoping.
+  await directory.sql`INSERT INTO internal_user_permission_overrides VALUES (${IDS.Arun},'territory.manage','GRANT'),(${IDS.Arun},'users.manage','GRANT')`;
+  const source=ROOT?fullSource():syntheticSource();
+  if (ROOT) {
+    assert.equal(source.matchesBaseline,true);
+    assert.equal(source.schools.filter((row)=>row.mobile).length,13);
+    assert.ok(source.schools.filter((row)=>row.rep).every((row)=>row.maps_url));
+  }
+  const { previewImport,applyImport }=require('../../src/services/crm/territoryImport');
+  const managerScope={manager:true,kind:'platform',actor:{id:IDS.operator,platform:true}};
+  const selected={Arun:IDS.Arun,Naveen:IDS.Naveen,Kiran:IDS.Kiran};
+  const preview=await previewImport(crm.sql,directory.sql,managerScope,source,selected);
+  const expected=source.counts.Arun+source.counts.Naveen+source.counts.Kiran;
+  assert.equal(preview.actions.CREATE,expected);
+  const result=await applyImport(crm.sql,directory.sql,managerScope,preview.id,false);
+  assert.equal(result.assigned,expected);
+  assert.deepEqual(await applyImport(crm.sql,directory.sql,managerScope,preview.id,false),result);
+  const next=await previewImport(crm.sql,directory.sql,managerScope,source,selected);
+  assert.equal(next.actions.KEEP,expected);
+  assert.equal((await applyImport(crm.sql,directory.sql,managerScope,next.id,false)).created,0);
+
+  const { createApp }=require('../../src/app');
+  const http=createApp().listen(0,'127.0.0.1');
+  await new Promise((resolve)=>http.once('listening',resolve));
+  t.after(()=>new Promise((resolve)=>http.close(resolve)));
+  const url=`http://127.0.0.1:${http.address().port}/api/super-admin`;
+  async function request(name,path,method='GET',body) {
+    const token=jwt.sign({sub:IDS[name],email:name+'@example.test'},secret);
+    const response=await fetch(url+path,{method,headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},
+      body:body?JSON.stringify(body):undefined});
+    const text=await response.text();
+    return {status:response.status,body:response.headers.get('content-type')?.includes('json')?JSON.parse(text):text};
+  }
+  const own=await request('Arun','/territory/schools?priority=A');
+  assert.equal(own.status,200,JSON.stringify(own.body));
+  const arun=own.body.rows.find((row)=>row.priority==='A');
+  const naveen=(await request('Naveen','/territory/schools')).body.rows[0];
+  assert.ok(arun && naveen);
+  assert.equal((await request('Arun',`/territory/schools/${naveen.account_id}`)).status,404);
+  assert.equal((await request('Arun','/territory/management/export')).status,403);
+  assert.equal((await request('Arun','/crm/accounts')).status,403);
+  assert.equal((await request('Arun','/backups/stats')).status,403);
+  const forbidden=await request('Arun','/field/plan/stops','POST',{school_account_id:naveen.account_id});
+  assert.equal(forbidden.status,404,JSON.stringify(forbidden.body));
+  const { importCandidates } = require('../../src/services/crm/territoryMaps');
+  const mapCandidate = Buffer.from(JSON.stringify({candidates:[{
+    source_id:arun.source_id,lat:16.87,lng:77.62,evidence:'https://www.openstreetmap.org/node/5512364481',
+    reason:'Test candidate from map data',
+  }]}));
+  assert.equal((await importCandidates(crm.sql,managerScope,mapCandidate)).candidates,1);
+  assert.equal((await importCandidates(crm.sql,managerScope,mapCandidate)).candidates,0);
+  const pendingSchool=await request('Arun',`/territory/schools/${arun.account_id}`);
+  assert.equal(pendingSchool.body.pin_state,'CANDIDATE');
+  const noGps=await request('Arun',`/territory/schools/${arun.account_id}/pin`,'PUT',{
+    method:'GPS',lat:16.87,lng:77.62,accuracy:100,captured_at:new Date().toISOString(),client_key:randomUUID()});
+  assert.equal(noGps.status,422);
+  const visit={outcome:'DM_UNAVAILABLE',location_note:'Location permission unavailable',client_key:randomUUID(),event_time:new Date().toISOString()};
+  assert.equal((await request('Arun',`/territory/schools/${arun.account_id}/visits`,'POST',visit)).status,422);
+  visit.next_action='Call principal';
+  visit.follow_at=new Date(Date.now()+86400000).toISOString();
+  const saved=await request('Arun',`/territory/schools/${arun.account_id}/visits`,'POST',visit);
+  assert.equal(saved.status,200,JSON.stringify(saved.body));
+  const replay=await request('Arun',`/territory/schools/${arun.account_id}/visits`,'POST',visit);
+  assert.equal(replay.body.id,saved.body.id);
+  const beforeTransfer=await request('Arun',`/territory/schools/${arun.account_id}`);
+  assert.equal(beforeTransfer.status,200,JSON.stringify(beforeTransfer.body));
+  assert.equal(beforeTransfer.body.followups.length,1);
+
+  const { kolkataDate }=require('../../src/services/crm/fieldVisits');
+  const monday=new Date(`${kolkataDate(1)}T00:00:00Z`);
+  monday.setUTCDate(monday.getUTCDate()+(8-monday.getUTCDay())%7);
+  const start=monday.toISOString().slice(0,10);
+  const drafted=await request('operator','/territory/days/draft','POST',{monday:start});
+  assert.equal(drafted.status,200,JSON.stringify(drafted.body));
+  assert.equal(drafted.body.field,source.counts.field);
+  const days=await request('Arun',`/territory/days?from=${start}`);
+  assert.equal(days.status,200,JSON.stringify(days.body));
+  const day=days.body[0];
+  const route=await request('Arun',`/territory/days/${day.id}/route`,'POST',{vehicle:'MOTORCYCLE',release:true});
+  assert.equal(route.status,200,JSON.stringify(route.body));
+  assert.equal(route.body.released_at,null);
+  assert.equal(route.body.road_meters,null);
+  assert.ok(route.body.hold.includes('Complete all road legs'));
+  const [published] = await crm.sql`
+    SELECT mobile FROM crm_territory_schools WHERE account_id=${arun.account_id}`;
+  assert.ok(published.mobile);
+  assert.equal((await request('Arun',`/territory/schools/${arun.account_id}/events`,'POST',{
+    kind:'WHATSAPP_PREFLIGHT',phone:published.mobile,client_key:randomUUID(),
+  })).status,200);
+  const demoKey=randomUUID();
+  const demoTime=new Date(Date.now()+86_400_000).toISOString();
+  const demo=await request('Arun',`/territory/schools/${arun.account_id}/demos`,'POST',{
+    starts_at:demoTime,agenda:'Attendance demo',client_key:demoKey,
+  });
+  assert.equal(demo.status,200,JSON.stringify(demo.body));
+  assert.equal((await request('Arun',`/territory/schools/${arun.account_id}/demos`,'POST',{
+    starts_at:demoTime,agenda:'Attendance demo',client_key:demoKey,
+  })).body.demo_id,demo.body.demo_id);
+
+  const selectedDay=(await request('Arun',`/territory/days/${day.id}`)).body;
+  assert.ok(selectedDay.stops.length);
+  const stub=createServer((req,res)=>{
+    let raw='';
+    req.on('data',(chunk)=>{raw+=chunk;});
+    req.on('end',()=>{
+      const sent=JSON.parse(raw);
+      assert.equal(sent.costing,'motorcycle');
+      assert.equal(sent.locations.length,2);
+      res.writeHead(200,{'Content-Type':'application/json'});
+      res.end(JSON.stringify({trip:{summary:{length:20,time:1800}}}));
+    });
+  }).listen(0,'127.0.0.1');
+  await new Promise((resolve)=>stub.once('listening',resolve));
+  t.after(()=>new Promise((resolve)=>stub.close(resolve)));
+  process.env.VALHALLA_URL=`http://127.0.0.1:${stub.address().port}/`;
+  const base=await request('operator','/territory/settings/base','PUT',{lat:16.866,lng:77.621,source:'https://example.test/office'});
+  assert.equal(base.status,200,JSON.stringify(base.body));
+  const budget=await request('operator','/territory/settings/budget','PUT',{
+    month:start,cap_type:'TEAM',cap:30_000,reserve:.1,motorcycle_kmpl:40,car_kmpl:15,fuel_rate:117.07,
+    fuel_rate_label:'Staging rate',field_allowance:0,per_stop_allowance:0,per_km_allowance:0,monthly_allowance:0,
+  });
+  assert.equal(budget.status,200,JSON.stringify(budget.body));
+  for(const [index,stop] of selectedDay.stops.entries()){
+    const set=await request('operator',`/territory/schools/${stop.school_account_id}/pin`,'PUT',{
+      method:'OFFICIAL',lat:16.88+index*.012,lng:77.63,evidence:'https://example.test/campus',client_key:randomUUID(),
+    });
+    assert.equal(set.status,200,JSON.stringify(set.body));
+    const appointment=await request('Arun',`/territory/days/${day.id}/stops/${stop.id}/appointment`,'PUT',{
+      at:`${start}T10:00:00+05:30`,
+    });
+    assert.equal(appointment.status,200,JSON.stringify(appointment.body));
+  }
+  const released=await request('Arun',`/territory/days/${day.id}/route`,'POST',{vehicle:'MOTORCYCLE',release:true});
+  assert.equal(released.status,200,JSON.stringify(released.body));
+  assert.ok(released.body.released_at);
+  assert.equal(released.body.legs.length,selectedDay.stops.length+1);
+  assert.equal(released.body.legs.at(-1).to,'Maddur');
+  assert.equal(released.body.road_meters,(selectedDay.stops.length+1)*20000);
+  const claimed=await request('Arun',`/territory/days/${day.id}/actual`,'PUT',{
+    vehicle:'MOTORCYCLE',odometer_start:100,odometer_end:180,actual_spend:243.50,
+  });
+  assert.equal(claimed.status,200,JSON.stringify(claimed.body));
+  assert.equal(claimed.body.actual_km,80);
+  const transfer=await request('operator',`/territory/schools/${arun.account_id}/transfer`,'POST',{executive_id:IDS.Naveen,reason:'Redistribute a route'});
+  assert.equal(transfer.status,200,JSON.stringify(transfer.body));
+  assert.equal((await request('Arun',`/territory/schools/${arun.account_id}`)).status,404);
+  const nowOwned=await request('Naveen',`/territory/schools/${arun.account_id}`);
+  assert.equal(nowOwned.status,200,JSON.stringify(nowOwned.body));
+  assert.equal(nowOwned.body.followups.length,1);
+  const [visitOwner]=await crm.sql`SELECT executive_id FROM sales_visits WHERE id=${saved.body.id}`;
+  assert.equal(visitOwner.executive_id,IDS.Arun);
+  assert.equal((await request('operator','/territory/management/report')).status,200);
+  assert.equal((await request('operator','/territory/management/export')).status,200);
+});

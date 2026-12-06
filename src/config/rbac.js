@@ -11,6 +11,7 @@ const ROLES = {
   SUPER_ADMIN: 'SUPER_ADMIN',
   SALES_MANAGER: 'SALES_MANAGER',
   SALES_EXECUTIVE: 'SALES_EXECUTIVE',
+  TERRITORY_SUPER_ADMIN: 'TERRITORY_SUPER_ADMIN',
   IMPLEMENTATION_MANAGER: 'IMPLEMENTATION_MANAGER',
   IMPLEMENTATION_EXECUTIVE: 'IMPLEMENTATION_EXECUTIVE',
   SUPPORT_MANAGER: 'SUPPORT_MANAGER',
@@ -71,6 +72,7 @@ const PERMISSIONS = {
   // Users & Team management permissions
   USERS_CREATE: 'users.create',
   USERS_MANAGE: 'users.manage',
+  TERRITORY_MANAGE: 'territory.manage',
   USERS_READ_TEAM: 'users.read.team',
 
   // Audit & Analytics permissions
@@ -94,6 +96,7 @@ const ROLE_PERMISSIONS = {
   [ROLES.CA]: [],
   [ROLES.FOUNDER]: ALL_PERMISSIONS,
   [ROLES.SUPER_ADMIN]: ALL_PERMISSIONS,
+  [ROLES.TERRITORY_SUPER_ADMIN]: [],
 
   [ROLES.SALES_MANAGER]: [
     PERMISSIONS.SCHOOLS_READ_ASSIGNED,
@@ -240,6 +243,15 @@ const ROLE_PERMISSIONS = {
   ],
 };
 
+// Scoped sales accounts may retain explicitly approved, bounded portal access.
+const TERRITORY_NON_SALES_GRANTS = new Set([
+  PERMISSIONS.SCHOOLS_READ_ASSIGNED, PERMISSIONS.SCHOOLS_UPDATE_ASSIGNED,
+  PERMISSIONS.REQUIREMENTS_READ, PERMISSIONS.REQUIREMENTS_CREATE,
+  PERMISSIONS.COMPLAINTS_READ, PERMISSIONS.COMPLAINTS_CREATE,
+  PERMISSIONS.COMPLAINTS_UPDATE_ASSIGNED, PERMISSIONS.CHECKLIST_READ,
+  PERMISSIONS.CHECKLIST_UPDATE, PERMISSIONS.CONFIGS_READ, PERMISSIONS.BUILDS_READ,
+]);
+
 function normalizeRole(role) {
   if (!role || typeof role !== 'string') return '';
   return role.trim().toUpperCase();
@@ -270,6 +282,7 @@ function getEffectivePermissions(role, overrides = []) {
   for (const override of overrides) {
     if (!override || !ALL_PERMISSIONS.includes(override.permission)) continue;
     if(norm===ROLES.CA&&!BOOKS_PERMISSION_SET.has(override.permission))continue;
+    if (norm === ROLES.TERRITORY_SUPER_ADMIN && !TERRITORY_NON_SALES_GRANTS.has(override.permission)) continue;
     if (String(override.effect).toUpperCase() === 'DENY') effective.delete(override.permission);
     if (String(override.effect).toUpperCase() === 'GRANT') effective.add(override.permission);
   }

@@ -5,6 +5,7 @@ const { sendResponse } = require('../../utils/apiResponse');
 const { authenticateUser } = require('../../middleware/rbac');
 const { CrmError, sendCrmError } = require('../../services/crm/errors');
 const field = require('../../services/crm/fieldVisits');
+const { territoryScope, schoolFor, uuid } = require('../../services/crm/territory');
 
 const ALLOWED = new Set(['SALES_EXECUTIVE', 'SALES_MANAGER', 'FOUNDER', 'SUPER_ADMIN']);
 
@@ -42,7 +43,18 @@ router.use(authenticateUser);
 
 const guard = (handler) => async (req, res) => {
   try {
-    const scope = fieldScope(req.user);
+    let scope;
+    if (req.user.role === 'TERRITORY_SUPER_ADMIN') {
+      const territory = await territoryScope(crmSql, req.user, req.superAdmin);
+      const reads = new Set(['/plan', '/schools/search']);
+      const allowed = req.method === 'GET' && reads.has(req.path) ||
+        req.method === 'POST' && req.path === '/plan/stops' ||
+        req.method === 'DELETE' && /^\/plan\/stops\/[^/]+$/.test(req.path);
+      if (!allowed) throw new CrmError(403, 'Open My Territory for field activity and reports', 'USE_TERRITORY_WORKSPACE');
+      scope = { kind: 'owner', actor: territory.actor, founderId: territory.executiveId, territory };
+    } else {
+      scope = fieldScope(req.user);
+    }
     await handler(req, res, scope);
   } catch (err) {
     return sendCrmError(res, err, { path: req.path });
@@ -88,8 +100,8 @@ router.post('/visits/:id/complete', guard(async (req, res, scope) => {
   return sendResponse(res, 200, await field.completeVisit(crmSql, scope, req.params.id, req.body || {}));
 }));
 
-router.get('/schools/search', guard(async (req, res) => {
-  return sendResponse(res, 200, await field.searchSchoolsForPlan(crmSql, req.query.q));
+router.get('/schools/search', guard(async (req, res, scope) => {
+  return sendResponse(res, 200, await field.searchSchoolsForPlan(crmSql, req.query.q, scope.territory?.ownerId));
 }));
 
 router.get('/plan', guard(async (req, res, scope) => {
@@ -97,11 +109,27 @@ router.get('/plan', guard(async (req, res, scope) => {
 }));
 
 router.post('/plan/stops', guard(async (req, res, scope) => {
-  return sendResponse(res, 201, await field.addPlanStop(crmSql, scope, req.body || {}));
+  const body = req.body || {};
+  const addStop = scope.territory
+    ? await crmSql.begin(async (tx) => {
+      await schoolFor(tx, scope.territory, uuid(body.school_account_id), true);
+      return field.addPlanStop(tx, scope, body);
+    })
+    : await field.addPlanStop(crmSql, scope, body);
+  return sendResponse(res, 201, addStop);
 }));
 
 router.delete('/plan/stops/:id', guard(async (req, res, scope) => {
-  return sendResponse(res, 200, await field.removePlanStop(crmSql, scope, req.params.id));
+  const result = scope.territory
+    ? await crmSql.begin(async (tx) => {
+      const visitId = uuid(req.params.id);
+      const [visit] = await tx`SELECT school_account_id FROM sales_visits WHERE id=${visitId} AND executive_id=${scope.founderId}`;
+      if (!visit?.school_account_id) throw new CrmError(404, 'Planned stop not found', 'NOT_FOUND');
+      await schoolFor(tx, scope.territory, visit.school_account_id, true);
+      return field.removePlanStop(tx, scope, visitId);
+    })
+    : await field.removePlanStop(crmSql, scope, req.params.id);
+  return sendResponse(res, 200, result);
 }));
 
 router.get('/today', guard(async (req, res, scope) => {

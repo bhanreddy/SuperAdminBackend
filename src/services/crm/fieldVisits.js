@@ -212,7 +212,7 @@ async function checkIn(sql, scope, body = {}) {
     }
   }
   if (planned && planned.status !== 'PLANNED') return planned;
-  const [count] = await sql`SELECT COUNT(*)::int AS c FROM sales_visits WHERE field_day_id = ${day.id}`;
+  const [count] = await sql`SELECT COALESCE(MAX(sequence_number),0)::int AS c FROM sales_visits WHERE field_day_id = ${day.id}`;
   const [visit] = await sql`
     INSERT INTO sales_visits (executive_id, field_day_id, school_account_id, lead_id, planned, unplanned,
       sequence_number, checkin_lat, checkin_lng, gps_accuracy, verification_status, proximity_distance_m,
@@ -570,7 +570,7 @@ async function ensurePlanDay(sql, scope, date) {
   return row;
 }
 
-async function searchSchoolsForPlan(sql, query) {
+async function searchSchoolsForPlan(sql, query, territoryOwner = null) {
   const q = String(query || '').trim();
   if (q.length < 2) return [];
   const term = `%${q}%`;
@@ -590,6 +590,7 @@ async function searchSchoolsForPlan(sql, query) {
       LIMIT 1
     ) c ON true
     WHERE a.vertical = 'SCHOOL' AND a.archived_at IS NULL
+      AND (${territoryOwner}::uuid IS NULL OR (a.owner_founder_id=${territoryOwner} AND EXISTS (SELECT 1 FROM crm_territory_schools t WHERE t.account_id=a.id)))
       AND (
         a.name ILIKE ${term}
         OR COALESCE(p.district_raw, '') ILIKE ${term}
@@ -616,6 +617,7 @@ async function getPlan(sql, scope, date) {
     LEFT JOIN crm_accounts a ON a.id = v.school_account_id
     LEFT JOIN crm_school_profiles p ON p.account_id = v.school_account_id
     WHERE v.field_day_id = ${day.id} AND v.status <> 'SKIPPED'
+      AND (${scope.territory?.ownerId || null}::uuid IS NULL OR (a.owner_founder_id=${scope.territory?.ownerId || null} AND a.archived_at IS NULL))
     ORDER BY v.sequence_number`;
   return { date: planDate, day, stops };
 }
@@ -623,7 +625,10 @@ async function getPlan(sql, scope, date) {
 async function addPlanStop(sql, scope, body = {}) {
   const date = body.date || kolkataDate(1);
   const day = await ensurePlanDay(sql, scope, date);
-  if (day.status === 'COMPLETED') throw new CrmError(400, 'That day is already closed', 'IMMUTABLE');
+  if (day.status === 'COMPLETED' || (scope.territory && day.territory_activity === 'OFFICE')) {
+    throw new CrmError(400, 'Choose an open field day for this stop', 'IMMUTABLE');
+  }
+  if (scope.territory) await sql`SELECT id FROM sales_field_days WHERE id=${day.id} FOR UPDATE`;
   if (!body.school_account_id) throw new CrmError(400, 'Choose a school from search', 'VALIDATION');
   const [school] = await sql`
     SELECT a.id, a.name, a.phone, p.locality_raw, p.city_raw, p.district_raw
@@ -639,7 +644,7 @@ async function addPlanStop(sql, scope, body = {}) {
   const priority = ['HIGH', 'MEDIUM', 'LOW'].includes(body.priority) ? body.priority : 'MEDIUM';
   const time = /^([01]\d|2[0-3]):[0-5]\d$/.test(body.appointment_time || '') ? body.appointment_time : null;
   const appointmentAt = time ? new Date(`${date}T${time}:00+05:30`).toISOString() : null;
-  const [count] = await sql`SELECT COUNT(*)::int AS c FROM sales_visits WHERE field_day_id = ${day.id}`;
+  const [count] = await sql`SELECT COALESCE(MAX(sequence_number),0)::int AS c FROM sales_visits WHERE field_day_id = ${day.id}`;
   const [stop] = await sql`
     INSERT INTO sales_visits (
       executive_id, field_day_id, school_account_id, planned, unplanned, sequence_number,
@@ -655,6 +660,7 @@ async function addPlanStop(sql, scope, body = {}) {
   await sql`UPDATE sales_field_days SET planned_count = planned_count + 1, updated_at = now() WHERE id = ${day.id}`;
   await sql`INSERT INTO sales_visit_events (visit_id, event_type, label, actor_id, metadata)
     VALUES (${stop.id}, 'PLANNED', 'Added to day plan', ${scope.founderId}, ${JSON.stringify({ date, priority })}::jsonb)`;
+  if (scope.territory) await sql`UPDATE crm_territory_trips SET released_at=NULL,signature='' WHERE field_day_id=${day.id}`;
   return { ...stop, school_name: school.name };
 }
 
@@ -667,6 +673,7 @@ async function removePlanStop(sql, scope, visitId) {
   await sql`UPDATE sales_visits SET status = 'SKIPPED', notes = 'Removed from plan', updated_at = now() WHERE id = ${visitId} AND status = 'PLANNED'`;
   await sql`INSERT INTO sales_visit_events (visit_id, event_type, label, actor_id) VALUES (${visitId}, 'SKIPPED', 'Removed from plan', ${scope.founderId})`;
   await sql`UPDATE sales_field_days SET planned_count = GREATEST(planned_count - 1, 0), updated_at = now() WHERE id = ${visit.field_day_id}`;
+  if (scope.territory) await sql`UPDATE crm_territory_trips SET released_at=NULL,signature='' WHERE field_day_id=${visit.field_day_id}`;
   return { removed: true };
 }
 

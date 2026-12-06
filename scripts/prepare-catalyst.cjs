@@ -21,6 +21,13 @@ fs.mkdirSync(build, { recursive: true });
 fs.cpSync(path.join(root, 'src'), path.join(build, 'src'), { recursive: true });
 fs.cpSync(path.join(root, 'templates'), path.join(build, 'templates'), { recursive: true });
 for (const file of ['package.json', 'package-lock.json']) fs.copyFileSync(path.join(root, file), path.join(build, file));
+const routeBundle = process.env.CATALYST_TERRITORY_ROUTER_DIR;
+if (routeBundle) {
+  for (const filename of ['config.json', 'release.json', 'tiles.tar', 'valhalla/bin/valhalla_service']) {
+    if (!fs.existsSync(path.join(routeBundle, filename))) throw new Error(`Missing territory router bundle file: ${filename}`);
+  }
+  fs.cpSync(routeBundle, path.join(build, 'routing'), { recursive: true });
+}
 // AppSail runs Linux x64; sharp needs that platform's native optional packages.
 execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['ci', '--omit=dev', '--ignore-scripts', '--os=linux', '--cpu=x64', '--libc=glibc', '--no-audit', '--no-fund'], { cwd: build, stdio: 'inherit' });
 const config = { ...template, env_variables: env };

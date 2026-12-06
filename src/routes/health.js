@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { territoryRouterState } = require('../services/crm/territoryRouter');
 
 function sendHealth(req, res) {
   res.json({
@@ -7,6 +8,7 @@ function sendHealth(req, res) {
     service: 'superadmin-backend',
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
+    territory_routing: territoryRouterState(),
   });
 }
 
