@@ -1,4 +1,5 @@
 const { randomUUID } = require('node:crypto');
+const { gzipSync, gunzipSync } = require('node:zlib');
 const { CrmError } = require('./errors');
 const { stableHash } = require('./helpers');
 const { maybeEnquiry } = require('./prospects');
@@ -42,6 +43,21 @@ async function resolveBindings(schoolSql, crmSql, actorId, input) {
   });
 }
 
+function batches(rows, size = 80) {
+  const parts = [];
+  for (let index = 0; index < rows.length; index += size) parts.push(rows.slice(index,index+size));
+  return parts;
+}
+
+function encodePreview(payload) {
+  return { encoding:'gzip-json', content:gzipSync(JSON.stringify(payload)).toString('base64') };
+}
+function decodePreview(payload) {
+  return payload.encoding === 'gzip-json'
+    ? JSON.parse(gunzipSync(Buffer.from(payload.content,'base64'),{maxOutputLength:32*1024*1024}).toString('utf8'))
+    : payload;
+}
+
 async function matchSchools(sql, source, reps) {
   const targets = source.schools.filter((row) => row.rep).map((row) => ({
     source_id: row.source_id, udise: row.normalized.udise_code, name: row.normalized.school_name_normalized,
@@ -49,7 +65,8 @@ async function matchSchools(sql, source, reps) {
     location: row.normalized.location.location_key, phone: row.normalized.phones[0]?.normalized || null,
     email: row.normalized.emails[0]?.normalized || null,
   }));
-  const results = await sql`
+  const results = [];
+  for (const batch of batches(targets)) results.push(...await sql`
     SELECT x.source_id, t.account_id AS bound_account, bound.archived_at AS bound_archived,
       COALESCE(matches.accounts, '[]'::jsonb) AS matches,
       CASE WHEN t.account_id IS NOT NULL THEN false ELSE EXISTS (
@@ -62,7 +79,7 @@ async function matchSchools(sql, source, reps) {
         SELECT 1 FROM enquiries e WHERE e.account_id IS NULL AND e.outcome='OPEN' AND
           ((x.email IS NOT NULL AND lower(e.email)=lower(x.email)) OR lower(trim(e.organization))=x.name)
       ) END AS unlinked_enquiry
-    FROM jsonb_to_recordset(${sql.json(targets)}::jsonb)
+    FROM jsonb_to_recordset(${sql.json(batch)}::jsonb)
       AS x(source_id text, udise text, name text, district text, mandal text, location text, phone text, email text)
     LEFT JOIN crm_territory_schools t USING (source_id)
     LEFT JOIN crm_accounts bound ON bound.id=t.account_id
@@ -83,7 +100,8 @@ async function matchSchools(sql, source, reps) {
         ORDER BY a.id LIMIT 8
       ) hit
     ) matches ON t.account_id IS NULL
-    ORDER BY x.source_id`;
+    ORDER BY x.source_id`);
+  results.sort((left,right)=>left.source_id < right.source_id ? -1 : left.source_id > right.source_id ? 1 : 0);
   const rows = new Map(source.schools.map((row) => [row.source_id, row]));
   return results.map((result) => {
     const row = rows.get(result.source_id);
@@ -112,7 +130,7 @@ async function previewImport(crmSql, schoolSql, scope, source, selected) {
   const decisions = await matchSchools(crmSql, source, reps);
   const payload = { source, selected, rep_ids: reps.map((rep) => rep.owner_id), hash: stableHash(decisions) };
   const [batch] = await crmSql`
-    INSERT INTO crm_territory_imports(actor_id,payload) VALUES (${scope.actor.id},${crmSql.json(payload)}) RETURNING id`;
+    INSERT INTO crm_territory_imports(actor_id,payload) VALUES (${scope.actor.id},${crmSql.json(encodePreview(payload))}) RETURNING id`;
   return {
     id: batch.id, counts: source.counts, matches_baseline: source.matchesBaseline, budget: source.budget,
     bindings: reps.map(({ id, source_label, full_name, email, role }) => ({ id, source_label, full_name, email, role })),
@@ -185,7 +203,7 @@ async function applyImport(crmSql, schoolSql, scope, id, acceptUnresolved) {
   const [preview] = await crmSql`SELECT * FROM crm_territory_imports WHERE id=${id} AND actor_id=${scope.actor.id}`;
   if (!preview) throw new CrmError(404, 'Import preview not found', 'NOT_FOUND');
   if (preview.applied_at) return preview.result;
-  const { source, selected, rep_ids: ownerIds, hash } = preview.payload;
+  const { source, selected, rep_ids: ownerIds, hash } = decodePreview(preview.payload);
   const reps = await resolveBindings(schoolSql, crmSql, scope.actor.id, selected);
   const check = await matchSchools(crmSql, source, reps);
   if (stableHash(check) !== hash || reps.some((rep, index) => rep.owner_id !== ownerIds[index])) {
@@ -222,7 +240,9 @@ async function applyImport(crmSql, schoolSql, scope, id, acceptUnresolved) {
       return { row, decision, rep: reps.find((rep) => rep.source_label === row.rep),
         id: decision?.action === 'CREATE' ? randomUUID() : decision?.account_id || null };
     });
-    await createAccounts(tx, items.filter((entry) => entry.decision?.action === 'CREATE'), scope.actor);
+    for (const batch of batches(items.filter((entry) => entry.decision?.action === 'CREATE'))) {
+      await createAccounts(tx,batch,scope.actor);
+    }
     for (const item of items.filter((entry) => entry.decision?.action === 'LINK')) {
       const updated = await tx`UPDATE crm_accounts SET owner_founder_id=${item.rep.owner_id},updated_at=now()
         WHERE id=${item.id} AND archived_at IS NULL AND account_type='PROSPECT'
@@ -236,18 +256,18 @@ async function applyImport(crmSql, schoolSql, scope, id, acceptUnresolved) {
     const rows = items.filter((entry) => entry.decision?.action !== 'REVIEW').map(({ row, id: account_id, rep }) => ({
       ...row, normalized: undefined, account_id, rep_id: rep?.id || null,
     }));
-    await tx`
+    for (const batch of batches(rows)) await tx`
       INSERT INTO crm_territory_schools(source_id,account_id,original_rep_id,school_name,district,mandal,locality,cluster,priority,score,maps_url,mobile,data)
       SELECT source_id,account_id,rep_id,name,district,mandal,locality,cluster,priority,score,maps_url,mobile,data
-      FROM jsonb_to_recordset(${tx.json(rows)}::jsonb) AS x(source_id text,account_id uuid,rep_id uuid,name text,district text,
+      FROM jsonb_to_recordset(${tx.json(batch)}::jsonb) AS x(source_id text,account_id uuid,rep_id uuid,name text,district text,
         mandal text,locality text,cluster text,priority text,score numeric,maps_url text,mobile text,data jsonb)
       ON CONFLICT (source_id) DO UPDATE SET school_name=EXCLUDED.school_name,district=EXCLUDED.district,mandal=EXCLUDED.mandal,
         locality=EXCLUDED.locality,cluster=EXCLUDED.cluster,priority=EXCLUDED.priority,score=EXCLUDED.score,
         maps_url=COALESCE(EXCLUDED.maps_url,crm_territory_schools.maps_url),mobile=COALESCE(EXCLUDED.mobile,crm_territory_schools.mobile),
         data=EXCLUDED.data`;
-    await tx`
+    for (const batch of batches(source.coverage)) await tx`
       INSERT INTO crm_territory_coverage(source_key,district,mandal,settlement,level,data)
-      SELECT source_key,district,mandal,settlement,level,data FROM jsonb_to_recordset(${tx.json(source.coverage)}::jsonb)
+      SELECT source_key,district,mandal,settlement,level,data FROM jsonb_to_recordset(${tx.json(batch)}::jsonb)
         AS x(source_key text,district text,mandal text,settlement text,level text,data jsonb)
       ON CONFLICT (source_key) DO UPDATE SET data=EXCLUDED.data`;
     await tx`
