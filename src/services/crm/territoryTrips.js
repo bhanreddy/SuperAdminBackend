@@ -88,16 +88,22 @@ async function setBudget(sql, scope, body) {
   });
 }
 
-async function draftSchedule(sql, scope, date) {
+async function draftSchedule(sql, scope, date, { notBefore } = {}) {
   managerOnly(scope);
   const monday = dateOnly(date);
-  required(new Date(`${monday}T00:00:00Z`).getUTCDay() === 1 && monday >= kolkataDate(), 'Choose a Monday on or after today (India time)');
+  const weekStart = new Date(`${monday}T00:00:00Z`);
+  const firstDay = notBefore == null ? monday : dateOnly(notBefore);
+  const daysFromMonday = (Date.parse(`${firstDay}T00:00:00Z`) - weekStart.getTime()) / 86_400_000;
+  required(weekStart.getUTCDay() === 1, 'Choose a Monday for the draft schedule');
+  required(daysFromMonday >= 0 && daysFromMonday < 28 && firstDay >= kolkataDate(),
+    'Choose a start date on or after today within the four-week schedule (India time)');
   return sql.begin(async (tx) => {
     await tx`SELECT pg_advisory_xact_lock(hashtext('territory-draft-schedule')::bigint)`;
     const [summary] = await tx`
       WITH scheduled AS (
         SELECT r.user_id,r.source_label,${monday}::date + ((s.week-1)*7+s.weekday) AS date,s.hub,s.notes,s.targets
         FROM crm_territory_schedule s JOIN crm_territory_reps r USING(source_label)
+        WHERE (s.week-1)*7+s.weekday >= ${daysFromMonday}
       ), created AS (
         INSERT INTO sales_field_days(executive_id,executive_name,date,status,started_at,client_key,territory_activity,territory_hub,territory_note)
         SELECT user_id,source_label,date,'PLANNED',NULL,'territory-draft:'||user_id::text||':'||date::text,
@@ -117,7 +123,8 @@ async function draftSchedule(sql, scope, date) {
         CROSS JOIN LATERAL unnest(template.targets) WITH ORDINALITY AS u(source_id,position)
         JOIN crm_territory_schools source ON source.source_id=u.source_id
         JOIN crm_accounts a ON a.id=source.account_id AND a.owner_founder_id=rep.owner_id AND a.archived_at IS NULL
-        WHERE NOT EXISTS(SELECT 1 FROM sales_visits v WHERE v.field_day_id=day.id AND v.school_account_id=source.account_id)
+        WHERE day.date>=${firstDay}::date
+          AND NOT EXISTS(SELECT 1 FROM sales_visits v WHERE v.field_day_id=day.id AND v.school_account_id=source.account_id)
       )
       INSERT INTO sales_visits(executive_id,field_day_id,school_account_id,planned,unplanned,sequence_number,status,checkin_at,
         priority,research_note,area_label,client_key,territory_draft_source)
@@ -131,7 +138,7 @@ async function draftSchedule(sql, scope, date) {
         SELECT count(*) FROM sales_visits v WHERE v.field_day_id=d.id AND v.planned AND v.status<>'SKIPPED'
       ),updated_at=now() WHERE d.id=ANY(${dayIds}::uuid[])`;
     }
-    await writeAudit(tx, scope.actor, 'territory_schedule', 'DRAFT', null, { monday, ...summary, stops: stops.length });
+    await writeAudit(tx, scope.actor, 'territory_schedule', 'DRAFT', null, { monday, first_day:firstDay, ...summary, stops: stops.length });
     return { ...summary, stops: stops.length, monday };
   });
 }
