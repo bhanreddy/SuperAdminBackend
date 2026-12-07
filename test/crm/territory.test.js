@@ -157,12 +157,24 @@ test('territory import, private HTTP access, visit replay, route release and ass
   assert.equal(founderSales.status,200,JSON.stringify(founderSales.body));
   assert.equal(founderSales.body.manager,false);
   assert.equal(founderSales.body.label,'Kiran');
+  assert.equal(founderSales.body.target,20);
+  assert.equal(founderSales.body.conversions.length,3);
+  assert.equal(founderSales.body.budget_approver,false);
   assert.equal(founderSales.body.campus.schools,source.counts.Kiran);
   assert.equal((await request('Kiran','/crm/accounts')).status,200);
   assert.equal((await request('Kiran',`/territory/schools/${naveen.account_id}`)).status,404);
   assert.equal((await request('Kiran','/territory/management/export')).status,403);
   assert.equal((await request('Kiran','/field/plan/stops','POST',{school_account_id:naveen.account_id})).status,404);
   const kiran = (await request('Kiran','/territory/schools')).body.rows[0];
+  const [{ owner_id: kiranOwner }] = await crm.sql`SELECT owner_id FROM crm_territory_reps WHERE user_id=${IDS.Kiran}`;
+  await crm.sql`INSERT INTO enquiries(name,email,account_id,assigned_to,outcome,closed_at)
+    VALUES ('First win','win@example.test',${kiran.account_id},${kiranOwner},'WON',now()),
+      ('Duplicate win','duplicate@example.test',${kiran.account_id},${kiranOwner},'WON',now()),
+      ('Previous month win','prior@example.test',${arun.account_id},${IDS.Arun},'WON',now()-interval '2 months'),
+      ('Repeat from previous month','repeat@example.test',${arun.account_id},${IDS.Arun},'WON',now())`;
+  const progress = (await request('Arun','/territory/today')).body.conversions;
+  assert.deepEqual(progress[0],{rep:'Kiran',won:1});
+  assert.deepEqual(progress.find(({rep})=>rep==='Arun'),{rep:'Arun',won:0});
   assert.equal((await request('Kiran','/field/visits/check-in','POST',{school_account_id:kiran.account_id})).status,403);
   const forbidden=await request('Arun','/field/plan/stops','POST',{school_account_id:naveen.account_id});
   assert.equal(forbidden.status,404,JSON.stringify(forbidden.body));
@@ -200,7 +212,7 @@ test('territory import, private HTTP access, visit replay, route release and ass
   const days=await request('Arun',`/territory/days?from=${start}`);
   assert.equal(days.status,200,JSON.stringify(days.body));
   const day=days.body[0];
-  const route=await request('Arun',`/territory/days/${day.id}/route`,'POST',{vehicle:'MOTORCYCLE',release:true});
+  const route=await request('Arun',`/territory/days/${day.id}/route`,'POST',{vehicle:'MOTORCYCLE',release:false});
   assert.equal(route.status,200,JSON.stringify(route.body));
   assert.equal(route.body.released_at,null);
   assert.equal(route.body.road_meters,null);
@@ -241,7 +253,7 @@ test('territory import, private HTTP access, visit replay, route release and ass
   assert.equal(base.status,200,JSON.stringify(base.body));
   const budget=await request('operator','/territory/settings/budget','PUT',{
     month:start,cap_type:'TEAM',cap:30_000,reserve:.1,motorcycle_kmpl:40,car_kmpl:15,fuel_rate:117.07,
-    fuel_rate_label:'Staging rate',field_allowance:0,per_stop_allowance:0,per_km_allowance:0,monthly_allowance:0,
+    fuel_rate_label:'Staging rate',field_allowance:50,per_stop_allowance:25,per_km_allowance:2,monthly_allowance:0,
   });
   assert.equal(budget.status,200,JSON.stringify(budget.body));
   for(const [index,stop] of selectedDay.stops.entries()){
@@ -254,12 +266,25 @@ test('territory import, private HTTP access, visit replay, route release and ass
     });
     assert.equal(appointment.status,200,JSON.stringify(appointment.body));
   }
-  const released=await request('Arun',`/territory/days/${day.id}/route`,'POST',{vehicle:'MOTORCYCLE',release:true});
+  assert.equal((await request('Arun',`/territory/days/${day.id}/route`,'POST',{vehicle:'MOTORCYCLE',release:true})).status,403);
+  const estimate=await request('operator',`/territory/days/${day.id}/route`,'POST',{vehicle:'MOTORCYCLE'});
+  assert.equal(estimate.status,200);
+  const reviewPath = `/territory/days?from=${start}&budget_review=1`;
+  assert.equal((await request('Arun',reviewPath)).status,403);
+  assert.ok((await request('operator',reviewPath)).body.some((row)=>row.id===day.id));
+  const quote = { vehicle:'MOTORCYCLE',release:true,expected_signature:estimate.body.signature,
+    expected_road_meters:estimate.body.road_meters,expected_total:estimate.body.planned_total_rupees };
+  assert.equal((await request('operator',`/territory/days/${day.id}/route`,'POST',{...quote,expected_road_meters:0})).status,409);
+  const released=await request('operator',`/territory/days/${day.id}/route`,'POST',quote);
   assert.equal(released.status,200,JSON.stringify(released.body));
   assert.ok(released.body.released_at);
+  assert.equal((await request('operator',`/territory/days/${day.id}/route`,'POST',quote)).body.released_at,released.body.released_at);
+  assert.ok(!(await request('operator',reviewPath)).body.some((row)=>row.id===day.id));
   assert.equal(released.body.legs.length,selectedDay.stops.length+1);
   assert.equal(released.body.legs.at(-1).to,'Maddur');
   assert.equal(released.body.road_meters,(selectedDay.stops.length+1)*20000);
+  const expectedCost = Number(estimate.body.planned_fuel_rupees) + 50 + 25 * selectedDay.stops.length + 2 * estimate.body.road_meters / 1000;
+  assert.equal(Number(released.body.planned_total_rupees),expectedCost);
   const claimed=await request('Arun',`/territory/days/${day.id}/actual`,'PUT',{
     vehicle:'MOTORCYCLE',odometer_start:100,odometer_end:180,actual_spend:243.50,
   });

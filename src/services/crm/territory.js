@@ -202,6 +202,15 @@ async function today(sql, scope) {
       ) AND NOT EXISTS (
         SELECT 1 FROM sales_visits v WHERE v.school_account_id=s.account_id AND v.status='COMPLETED'
       )
+    ), first_wins AS (
+      SELECT DISTINCT ON (e.account_id) e.account_id,e.assigned_to,e.closed_at
+      FROM enquiries e JOIN crm_territory_schools t ON t.account_id=e.account_id
+      WHERE e.outcome='WON' AND e.closed_at<=now()
+      ORDER BY e.account_id,e.closed_at,e.id
+    ), monthly_wins AS (
+      SELECT assigned_to,count(*)::int AS won FROM first_wins
+      WHERE closed_at >= (date_trunc('month', ${date}::date)::timestamp AT TIME ZONE 'Asia/Kolkata')
+      GROUP BY assigned_to
     )
     SELECT
       (SELECT jsonb_build_object('schools',count(*)::int,
@@ -212,13 +221,16 @@ async function today(sql, scope) {
         'first_contacts',count(*) FILTER(WHERE kind='FIRST_CONTACT')::int) FROM queue) AS workload,
       COALESCE((SELECT jsonb_agg(to_jsonb(q) ORDER BY rank,at NULLS LAST,score DESC NULLS LAST,account_id,id)
         FROM (SELECT * FROM queue ORDER BY rank,at NULLS LAST,score DESC NULLS LAST,account_id,id LIMIT 60) q),'[]') AS rows,
+      COALESCE((SELECT jsonb_agg(jsonb_build_object('rep',r.source_label,'won',COALESCE(w.won,0))
+        ORDER BY COALESCE(w.won,0) DESC,r.source_label) FROM crm_territory_reps r
+        LEFT JOIN monthly_wins w ON w.assigned_to=r.owner_id),'[]'::jsonb) AS conversions,
       (SELECT jsonb_build_object('id',d.id,'date',d.date::text,'hub',d.territory_hub,
         'stops',d.planned_count,'released',t.released_at IS NOT NULL)
         FROM sales_field_days d LEFT JOIN crm_territory_trips t ON t.field_day_id=d.id
         WHERE d.territory_activity='FIELD' AND d.date>=${date}::date
           AND d.status='PLANNED' AND d.executive_id=${scope.executiveId}
         ORDER BY d.date LIMIT 1) AS next_field_day`;
-  return { date, manager: scope.manager, label: scope.label, ...result };
+  return { date, manager: scope.manager, budget_approver: scope.manager && scope.actor.platform, label: scope.label, target:20, ...result };
 }
 
 async function writeEvent(tx, scope, accountId, kind, details, key = null) {
@@ -390,6 +402,9 @@ async function logVisit(sql, scope, accountId, body) {
     const [day] = await tx`SELECT * FROM sales_field_days WHERE executive_id=${executiveId} AND date=${date} FOR UPDATE`;
     const [planned] = await tx`SELECT * FROM sales_visits WHERE field_day_id=${day.id} AND executive_id=${executiveId} AND school_account_id=${accountId}
       AND status='PLANNED' ORDER BY sequence_number LIMIT 1 FOR UPDATE`;
+    if (day.status === 'PLANNED' && (day.territory_activity === 'FIELD' || planned)) {
+      throw new CrmError(409, 'Start the approved field day before recording route visits.', 'FIELD_DAY_NOT_STARTED');
+    }
     const [lead] = await tx`SELECT id FROM enquiries WHERE account_id=${accountId} AND assigned_to=${school.owner_founder_id} AND outcome='OPEN' ORDER BY created_at LIMIT 1`;
     const CRMOutcome = outcome === 'VISITED' ? null : outcome;
     const { priority, reasons } = scoreQualification(qualification);

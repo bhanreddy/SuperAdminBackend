@@ -51,15 +51,21 @@ async function setBase(sql, scope, body) {
       VALUES (true,${lat},${lng},${source},${scope.actor.id}) ON CONFLICT(singleton) DO UPDATE
       SET lat=EXCLUDED.lat,lng=EXCLUDED.lng,source=EXCLUDED.source,updated_by=EXCLUDED.updated_by,updated_at=now()
       RETURNING lat,lng,source,updated_at`;
-    await tx`UPDATE crm_territory_trips SET released_at=NULL,signature='' WHERE released_at IS NOT NULL AND field_day_id IN(
+    await tx`UPDATE crm_territory_trips SET released_at=NULL,signature='' WHERE signature<>'' AND field_day_id IN(
       SELECT id FROM sales_field_days WHERE date>=${kolkataDate()}::date AND status='PLANNED')`;
     await writeAudit(tx, scope.actor, 'territory_budget', 'SET_MADDUR_BASE', null, { source });
     return base;
   });
 }
 
+function requireBudgetApprover(scope) {
+  if (!scope.manager || !scope.actor.platform) {
+    throw new CrmError(403, 'SuperAdmin budget approval is required', 'BUDGET_APPROVAL_REQUIRED');
+  }
+}
+
 async function setBudget(sql, scope, body) {
-  managerOnly(scope);
+  requireBudgetApprover(scope);
   const month = monthOf(body.month);
   const capType = body.cap_type;
   required(['REP','TEAM'].includes(capType), 'Choose a per-rep or team cap');
@@ -73,6 +79,7 @@ async function setBudget(sql, scope, body) {
   const allowances = ['field_allowance','per_stop_allowance','per_km_allowance','monthly_allowance']
     .map((key) => decimal(body[key], key.replace(/_/g, ' ')));
   return sql.begin(async (tx) => {
+    await lockBudgetMonth(tx, month);
     const [budget] = await tx`INSERT INTO crm_territory_months(month,cap_type,cap,reserve,fuel_rate,fuel_rate_label,motorcycle_kmpl,car_kmpl,
       field_allowance,per_stop_allowance,per_km_allowance,monthly_allowance,updated_by)
       VALUES (${month},${capType},${cap},${reserve},${fuelRate},${label},${motorcycle},${car},${allowances[0]},${allowances[1]},${allowances[2]},${allowances[3]},${scope.actor.id})
@@ -81,7 +88,7 @@ async function setBudget(sql, scope, body) {
         field_allowance=EXCLUDED.field_allowance,per_stop_allowance=EXCLUDED.per_stop_allowance,
         per_km_allowance=EXCLUDED.per_km_allowance,monthly_allowance=EXCLUDED.monthly_allowance,updated_by=EXCLUDED.updated_by,updated_at=now()
       RETURNING *`;
-    await tx`UPDATE crm_territory_trips SET released_at=NULL,signature='' WHERE released_at IS NOT NULL AND field_day_id IN(
+    await tx`UPDATE crm_territory_trips SET released_at=NULL,signature='' WHERE signature<>'' AND field_day_id IN(
       SELECT id FROM sales_field_days WHERE date_trunc('month',date)::date=${month}::date AND status='PLANNED')`;
     await writeAudit(tx, scope.actor, 'territory_budget', 'SET_MONTH', null, { month, cap, cap_type: capType, fuel_rate: fuelRate });
     return budget;
@@ -145,14 +152,25 @@ async function draftSchedule(sql, scope, date, { notBefore } = {}) {
 
 async function listDays(sql, scope, query) {
   const from = query.from ? dateOnly(query.from) : kolkataDate();
+  const budgetReview = query.budget_review === '1';
+  if (budgetReview) requireBudgetApprover(scope);
   const executive = scope.manager ? (query.executive_id ? uuid(query.executive_id) : null) : scope.executiveId;
   return sql`
     SELECT d.id,d.date::text AS date,d.status,d.territory_activity,d.territory_hub,d.territory_note,d.planned_count,
-      r.source_label,t.released_at,t.road_meters,t.planned_fuel_rupees,t.actual_spend
+      r.source_label,t.released_at,
+      CASE WHEN t.signature<>'' THEN t.road_meters END AS road_meters,
+      CASE WHEN t.signature<>'' THEN t.planned_fuel_rupees END AS planned_fuel_rupees,
+      CASE WHEN t.signature<>'' THEN t.planned_total_rupees END AS planned_total_rupees,t.actual_spend
     FROM sales_field_days d JOIN crm_territory_reps r ON r.user_id=d.executive_id
     LEFT JOIN crm_territory_trips t ON t.field_day_id=d.id
     WHERE (${executive}::uuid IS NULL OR d.executive_id=${executive}) AND d.date>=${from}::date AND d.date<${from}::date+28
+      AND (NOT ${budgetReview} OR (d.status='PLANNED' AND d.territory_activity IS DISTINCT FROM 'OFFICE'
+        AND t.signature<>'' AND t.road_meters IS NOT NULL AND t.planned_total_rupees IS NOT NULL AND t.released_at IS NULL))
     ORDER BY d.date,r.source_label LIMIT 100`;
+}
+
+function lockBudgetMonth(tx, month) {
+  return tx`SELECT pg_advisory_xact_lock(hashtext(${`territory-budget:${month}`})::bigint)`;
 }
 
 async function dayFor(sql, scope, id, lock = false) {
@@ -261,10 +279,12 @@ async function confirmAppointment(sql, scope, dayId, visitId, value) {
 }
 
 async function calculateTrip(sql, scope, id, body) {
+  const approving = body.release === true;
+  if (approving) requireBudgetApprover(scope);
   const mode = vehicle(body.vehicle);
   const other = optionalDecimal(body.other_cost, 'additional trip costs') ?? 0;
   const { day, stops, base, budget, trip } = await tripDetails(sql, scope, id);
-  required(day.status !== 'COMPLETED' && day.territory_activity !== 'OFFICE', 'Select an open field day');
+  required(day.status === 'PLANNED' && day.territory_activity !== 'OFFICE', 'Select a planned field day');
   required(stops.length > 0 && stops.length <= MAX_STOPS, `Plan between one and ${MAX_STOPS} school stops`);
   const signature = signatureFor(stops, base, budget, mode, other);
   const legs = trip?.signature === signature && trip.road_meters != null
@@ -272,16 +292,21 @@ async function calculateTrip(sql, scope, id, body) {
   const roadMeters = legs.every((leg) => Number.isInteger(leg.meters)) ? legs.reduce((total, leg) => total + leg.meters, 0) : null;
   const estimate = budgetEstimate(roadMeters, mode, budget, other, stops.length);
   return sql.begin(async (tx) => {
-    const releaseKey = `territory-cost:${day.executive_id}:${monthOf(day.date)}`;
-    await tx`SELECT pg_advisory_xact_lock(hashtext(${releaseKey})::bigint)`;
+    await lockBudgetMonth(tx, monthOf(day.date));
     const lockedDay = await dayFor(tx, scope, id, true);
-    const [record] = await tx`SELECT vehicle,odometer_start FROM crm_territory_trips WHERE field_day_id=${id}`;
+    const [record] = await tx`SELECT * FROM crm_territory_trips WHERE field_day_id=${id}`;
+    if (approving && (body.expected_signature !== signature || record?.signature !== signature ||
+        record.road_meters == null || record.road_meters !== roadMeters || record.road_meters !== body.expected_road_meters ||
+        record.planned_total_rupees == null || record.planned_total_rupees !== body.expected_total ||
+        Number(record.planned_total_rupees) !== estimate?.total)) {
+      throw new CrmError(409, 'The estimate changed. Recalculate and review before approving.', 'TRIP_CHANGED');
+    }
     if (record?.odometer_start != null && record.vehicle !== mode) {
       throw new CrmError(409, 'The trip already has actual odometer readings for another vehicle', 'VEHICLE_CHANGED');
     }
     const currentStops = await stopsFor(tx, lockedDay);
     const current = await baseAndBudget(tx, day.date);
-    if (lockedDay.status === 'COMPLETED' || signatureFor(currentStops, current.base, current.budget, mode, other) !== signature) {
+    if (lockedDay.status !== 'PLANNED' || signatureFor(currentStops, current.base, current.budget, mode, other) !== signature) {
       throw new CrmError(409, 'The route or budget changed during calculation. Refresh and retry.', 'TRIP_CHANGED');
     }
     const [used] = await tx`
@@ -302,7 +327,11 @@ async function calculateTrip(sql, scope, id, body) {
     if (stops.some((stop)=>stop.pin_state!=='VERIFIED')) hold.push('Verify each campus pin before confirming the field day');
     if (!budgetReady) hold.push('Set the approved cap and operating allowances');
     if (available != null && estimate.total > available) hold.push('The trip exceeds the monthly operating balance');
-    const released = body.release === true && hold.length === 0;
+    const review = { base: current.base, budget: current.budget, stops: currentStops };
+    if (approving && record.released_at) {
+      return { ...record, review, hold: [], remaining_before_trip: available, estimated_liters: estimate.liters };
+    }
+    const released = approving && hold.length === 0;
     const [saved] = await tx`
       INSERT INTO crm_territory_trips(field_day_id,vehicle,signature,legs,road_meters,planned_fuel_rupees,planned_total_rupees,other_cost,released_at)
       VALUES (${id},${mode},${signature},${tx.json(legs)},${roadMeters},${estimate?.fuel ?? null},${estimate?.total ?? null},${other},
@@ -310,10 +339,10 @@ async function calculateTrip(sql, scope, id, body) {
       ON CONFLICT (field_day_id) DO UPDATE SET vehicle=EXCLUDED.vehicle,signature=EXCLUDED.signature,legs=EXCLUDED.legs,
         road_meters=EXCLUDED.road_meters,planned_fuel_rupees=EXCLUDED.planned_fuel_rupees,planned_total_rupees=EXCLUDED.planned_total_rupees,
         other_cost=EXCLUDED.other_cost,released_at=CASE WHEN EXCLUDED.released_at IS NOT NULL THEN EXCLUDED.released_at
-          WHEN crm_territory_trips.signature=EXCLUDED.signature AND ${hold.length === 0} THEN crm_territory_trips.released_at ELSE NULL END,updated_at=now()
+          WHEN crm_territory_trips.signature=EXCLUDED.signature THEN crm_territory_trips.released_at ELSE NULL END,updated_at=now()
       RETURNING *`;
-    if (released) await writeAudit(tx, scope.actor, 'territory_trip', 'RELEASE', id, { planned_total: estimate.total, vehicle: mode });
-    return { ...saved, hold, remaining_before_trip: available, estimated_liters: estimate?.liters ?? null };
+    if (released) await writeAudit(tx, scope.actor, 'territory_trip', 'RELEASE', id, { planned_total: estimate.total, vehicle: mode, road_meters: roadMeters, schools: stops.length });
+    return { ...saved, review, hold: saved.released_at ? [] : hold, remaining_before_trip: available, estimated_liters: estimate?.liters ?? null };
   });
 }
 
