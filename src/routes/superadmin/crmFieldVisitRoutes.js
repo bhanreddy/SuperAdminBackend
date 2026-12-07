@@ -139,12 +139,10 @@ router.get('/plan', guard(async (req, res, scope) => {
 
 router.post('/plan/stops', guard(async (req, res, scope) => {
   const body = req.body || {};
-  const addStop = scope.territory
-    ? await crmSql.begin(async (tx) => {
-      await schoolFor(tx, scope.territory, uuid(body.school_account_id), true);
-      return field.addPlanStop(tx, scope, body);
-    })
-    : await field.addPlanStop(crmSql, scope, body);
+  const addStop = await crmSql.begin(async (tx) => {
+    if (scope.territory) await schoolFor(tx, scope.territory, uuid(body.school_account_id), true);
+    return field.addPlanStop(tx, scope, body);
+  });
   return sendResponse(res, 201, addStop);
 }));
 

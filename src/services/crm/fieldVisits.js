@@ -1,6 +1,7 @@
 const { CrmError } = require('./errors');
 const { computeTravelDistance, proximityMeters, verifyProximity, selectOrigin } = require('./distanceEngine');
 const { assertLeadAccess } = require('./accessPolicy');
+const { prepareSchoolVisit, scheduleSchoolRevisit } = require('./schoolVisitForm');
 
 const OUTCOME_STAGE = {
   INTERESTED: 'CONTACTED',
@@ -16,10 +17,14 @@ const OUTCOME_STAGE = {
   CLOSED_LOST: 'LOST',
 };
 
-function kolkataDate(offsetDays = 0) {
-  const today = new Intl.DateTimeFormat('en-CA', {
+function indiaVisitDate(value) {
+  return new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).format(new Date());
+  }).format(new Date(value));
+}
+
+function kolkataDate(offsetDays = 0) {
+  const today = indiaVisitDate(new Date());
   if (!offsetDays) return today;
   const [year, month, day] = today.split('-').map(Number);
   const shifted = new Date(Date.UTC(year, month - 1, day + offsetDays));
@@ -160,8 +165,14 @@ async function resolveOrigin(sql, executiveId, fieldDayId) {
 async function checkIn(sql, scope, body = {}) {
   const executiveId = scope.founderId;
   if (!executiveId) throw new CrmError(403, 'Executive scope required', 'SCOPE_REQUIRED');
+  if (body.expected_actor_id && body.expected_actor_id !== scope.actor?.id) {
+    throw new CrmError(403, 'This check-in belongs to another signed-in account', 'DRAFT_OWNER_MISMATCH');
+  }
   if (!body.school_account_id && !body.lead_id) throw new CrmError(400, 'school_account_id or lead_id required', 'VALIDATION');
-  if (body.checkin_lat == null || body.checkin_lng == null) throw new CrmError(400, 'GPS required for check-in', 'VALIDATION');
+  const hasLocation = body.checkin_lat != null && body.checkin_lng != null;
+  if (!hasLocation && !body.remote_reason) {
+    throw new CrmError(400, 'Select why the location could not be verified', 'REMOTE_REASON_REQUIRED');
+  }
   // Ownership: executive can only check in to own leads (platform bypasses)
   let lead = null;
   if (body.lead_id && scope.kind !== 'platform') {
@@ -185,11 +196,12 @@ async function checkIn(sql, scope, body = {}) {
   }
   const clientKey = body.client_key;
   if (!clientKey) throw new CrmError(400, 'client_key required (idempotent offline sync)', 'VALIDATION');
-  const [existing] = await sql`SELECT * FROM sales_visits WHERE client_key = ${clientKey}`;
+  const [existing] = await sql`SELECT * FROM sales_visits WHERE client_key = ${clientKey} AND executive_id = ${executiveId}`;
   if (existing) return existing;
   const [planned] = body.visit_id
     ? await sql`SELECT * FROM sales_visits WHERE id = ${body.visit_id} AND executive_id = ${executiveId} AND field_day_id = ${day.id}`
     : await sql`SELECT * FROM sales_visits WHERE field_day_id = ${day.id} AND school_account_id = ${body.school_account_id || null} AND status = 'PLANNED' LIMIT 1`;
+  if (body.visit_id && !planned) throw new CrmError(404, 'Visit is not scheduled for today', 'NOT_FOUND');
   if (planned?.status === 'PLANNED') {
     const [visit] = await sql`
       UPDATE sales_visits SET status = 'CHECKED_IN', checkin_at = now(),
@@ -211,16 +223,19 @@ async function checkIn(sql, scope, body = {}) {
       return visit;
     }
   }
-  if (planned && planned.status !== 'PLANNED') return planned;
+  if (planned) {
+    const [current] = await sql`SELECT * FROM sales_visits WHERE id=${planned.id}`;
+    return current;
+  }
   const [count] = await sql`SELECT COALESCE(MAX(sequence_number),0)::int AS c FROM sales_visits WHERE field_day_id = ${day.id}`;
   const [visit] = await sql`
     INSERT INTO sales_visits (executive_id, field_day_id, school_account_id, lead_id, planned, unplanned,
-      sequence_number, checkin_lat, checkin_lng, gps_accuracy, verification_status, proximity_distance_m,
+      sequence_number, checkin_at, checkin_lat, checkin_lng, gps_accuracy, verification_status, proximity_distance_m,
       remote_reason, previous_visit_id, origin_type, origin_lat, origin_lng,
       route_distance_km, straight_distance_km, distance_source, distance_calculated_at, client_key)
     VALUES (${executiveId}, ${day.id}, ${body.school_account_id || null}, ${body.lead_id || null},
-      ${body.planned ?? true}, ${body.unplanned ?? false}, ${count.c + 1},
-      ${body.checkin_lat}, ${body.checkin_lng}, ${body.gps_accuracy || null},
+      ${body.planned ?? true}, ${body.unplanned ?? false}, ${count.c + 1}, now(),
+      ${body.checkin_lat ?? null}, ${body.checkin_lng ?? null}, ${body.gps_accuracy || null},
       ${verification}, ${proxM}, ${body.remote_reason || null},
       ${origin.previous_visit_id || null}, ${origin.type}, ${origin.lat}, ${origin.lng},
       ${dist.route_distance_km}, ${dist.straight_distance_km}, ${dist.distance_source}, now(), ${clientKey})
@@ -263,55 +278,79 @@ async function updateVisit(sql, scope, visitId, body = {}) {
 }
 
 async function completeVisit(sql, scope, visitId, body = {}) {
-  const [visit] = await sql`SELECT * FROM sales_visits WHERE id = ${visitId}`;
-  if (!visit) throw new CrmError(404, 'Visit not found', 'NOT_FOUND');
-  if (scope.kind !== 'platform' && visit.executive_id !== scope.founderId) throw new CrmError(404, 'Visit not found', 'NOT_FOUND');
-  if (visit.status === 'PLANNED') throw new CrmError(400, 'Check in before completing this visit', 'NOT_CHECKED_IN');
-  if (visit.status === 'COMPLETED') return visit;
-  if (!body.visit_outcome && !visit.visit_outcome) throw new CrmError(400, 'visit_outcome required', 'VALIDATION');
-  const outcome = body.visit_outcome || visit.visit_outcome;
-  if (outcome === 'CLOSED_LOST' && !body.lost_reason && !visit.lost_reason) {
-    throw new CrmError(400, 'lost_reason required', 'VALIDATION');
-  }
-  const needsAction = ['INTERESTED', 'DEMO_COMPLETED', 'FOLLOW_UP_REQUIRED', 'PROPOSAL_REQUESTED', 'PILOT_REQUESTED', 'NEGOTIATION', 'REVISIT_REQUIRED'];
-  if (needsAction.includes(outcome) && (!body.next_action?.action || !body.next_action?.due_at)) {
-    throw new CrmError(400, 'next_action (action + due_at) required for this outcome', 'NEXT_ACTION_REQUIRED');
-  }
-  const duration = Math.max(1, Math.round((Date.now() - new Date(visit.checkin_at).getTime()) / 60000));
-  const [profile] = visit.school_account_id ? await sql`SELECT * FROM school_sales_profiles WHERE account_id = ${visit.school_account_id}` : [];
-  const qual = body.qualification || visit.qualification || {};
-  const { priority, reasons } = scoreQualification(qual, profile || {});
-  await sql`UPDATE sales_visits SET status = 'COMPLETED', checkout_at = now(),
-    checkout_lat = ${body.checkout_lat || null}, checkout_lng = ${body.checkout_lng || null},
-    visit_outcome = ${outcome}, lost_reason = ${body.lost_reason || visit.lost_reason || null},
-    visit_duration_minutes = ${duration}, qualification = ${JSON.stringify(qual)}::jsonb,
-    priority = ${priority}, priority_reasons = ${JSON.stringify(reasons)}::jsonb,
-    notes = COALESCE(${body.notes || null}, notes), updated_at = now() WHERE id = ${visitId}`;
-  await sql`INSERT INTO sales_visit_events (visit_id, event_type, label, actor_id, metadata)
-    VALUES (${visitId}, 'COMPLETED', ${'Visit completed: ' + outcome}, ${visit.executive_id}, ${JSON.stringify({ priority, reasons })}::jsonb)`;
-  if (needsAction.includes(outcome)) {
-    await sql`INSERT INTO sales_followups (visit_id, account_id, lead_id, executive_id, action, due_at, contact_name, notes)
-      VALUES (${visitId}, ${visit.school_account_id}, ${visit.lead_id}, ${visit.executive_id},
-        ${body.next_action.action}, ${body.next_action.due_at}, ${body.next_action.contact_name || null}, ${body.next_action.notes || null})`;
-  }
-  // CRM pipeline sync (lead stage advance) — append-only stage history via salesCrm
-  if (visit.lead_id) {
+  const { visit, changed } = await sql.begin(async (tx) => {
+    if (body.expected_actor_id && body.expected_actor_id !== scope.actor?.id) {
+      throw new CrmError(403, 'This visit draft belongs to another signed-in account', 'DRAFT_OWNER_MISMATCH');
+    }
+    const [visit] = await tx`SELECT * FROM sales_visits WHERE id = ${visitId} FOR UPDATE`;
+    if (!visit || (scope.kind !== 'platform' && visit.executive_id !== scope.founderId)) {
+      throw new CrmError(404, 'Visit not found', 'NOT_FOUND');
+    }
+    if (visit.status === 'COMPLETED') return { visit, changed: false };
+    if (!['CHECKED_IN', 'IN_PROGRESS'].includes(visit.status)) {
+      throw new CrmError(400, 'Check in before completing this visit', 'NOT_CHECKED_IN');
+    }
+
+    const today = kolkataDate();
+    const visitDate = visit.checkin_at ? indiaVisitDate(visit.checkin_at) : today;
+    const form = body.visit_form == null ? null : await prepareSchoolVisit(tx, body.visit_form, visit.school_account_id,
+      { visitDate, today, latest: kolkataDate(90) });
+    const outcome = form ? form.outcome : body.visit_outcome || visit.visit_outcome;
+    if (!form && !outcome) throw new CrmError(400, 'visit_outcome required', 'VALIDATION');
+    const lostReason = body.lost_reason || visit.lost_reason || (outcome === 'CLOSED_LOST' ? body.notes?.trim() : null);
+    if (outcome === 'CLOSED_LOST' && !lostReason) throw new CrmError(400, 'lost_reason required', 'VALIDATION');
+    const needsAction = ['INTERESTED', 'DEMO_COMPLETED', 'FOLLOW_UP_REQUIRED', 'PROPOSAL_REQUESTED', 'PILOT_REQUESTED', 'NEGOTIATION', 'REVISIT_REQUIRED'];
+    const followup = form ? form.followup : needsAction.includes(outcome) ? body.next_action : null;
+    if (!form && needsAction.includes(outcome) && (!followup?.action || !followup?.due_at)) {
+      throw new CrmError(400, 'next_action (action + due_at) required for this outcome', 'NEXT_ACTION_REQUIRED');
+    }
+
+    const duration = visit.checkin_at ? Math.max(1, Math.round((Date.now() - new Date(visit.checkin_at).getTime()) / 60000)) : 1;
+    const [profile] = visit.school_account_id ? await tx`SELECT * FROM school_sales_profiles WHERE account_id = ${visit.school_account_id}` : [];
+    const qual = form ? { ...visit.qualification, ...form.qualification } : body.qualification || visit.qualification || {};
+    const { priority, reasons } = scoreQualification(qual, profile || {});
+    const notes = form ? form.reason || body.notes || null : body.notes || null;
+    const contactName = form ? form.contactName : visit.contact_name;
+    const formData = form ? tx.json(form.form) : null;
+    const [updated] = await tx`UPDATE sales_visits SET status='COMPLETED', checkout_at=now(),
+      checkin_at=COALESCE(checkin_at,now()), checkout_lat=${body.checkout_lat ?? null}, checkout_lng=${body.checkout_lng ?? null},
+      visit_outcome=${outcome}, lost_reason=${lostReason}, visit_duration_minutes=${duration}, qualification=${tx.json(qual)},
+      priority=${priority}, priority_reasons=${tx.json(reasons)}, notes=COALESCE(${notes},notes),
+      contact_name=${contactName}, visit_form=COALESCE(${formData},visit_form), updated_at=now()
+      WHERE id=${visitId} RETURNING *`;
+    await tx`INSERT INTO sales_visit_events (visit_id,event_type,label,actor_id,metadata)
+      VALUES (${visitId},'COMPLETED',${outcome ? 'Visit completed: ' + outcome : 'Visit completed'},
+        ${visit.executive_id},${tx.json({ priority, reasons })})`;
+    if (followup) {
+      await tx`INSERT INTO sales_followups (visit_id,account_id,lead_id,executive_id,action,due_at,contact_name,notes)
+        VALUES (${visitId},${visit.school_account_id},${visit.lead_id},${visit.executive_id},
+          ${followup.action},${followup.due_at},${contactName || followup.contact_name || null},${followup.notes || null})`;
+    }
+    if (form?.form.outcome === 'DEMO') {
+      await tx`UPDATE sales_field_days SET demo_count=demo_count+1,updated_at=now() WHERE id=${visit.field_day_id}
+        AND NOT EXISTS (SELECT 1 FROM sales_demo_sessions WHERE visit_id=${visitId})`;
+    }
+    if (visit.school_account_id) {
+      await tx`INSERT INTO school_sales_profiles (account_id,visit_count,last_visit_at)
+        VALUES (${visit.school_account_id},1,now())
+        ON CONFLICT (account_id) DO UPDATE SET visit_count=school_sales_profiles.visit_count+1,last_visit_at=now()`;
+    }
+    if (form) await scheduleSchoolRevisit(tx, updated, form.form.next_visit_date, scope.actor || {});
+    return { visit: updated, changed: true };
+  });
+
+  if (changed && visit.lead_id) {
     try {
       const salesCrm = require('./salesCrm');
+      const outcome = visit.visit_outcome;
       const stage = OUTCOME_STAGE[outcome];
       if (stage === 'WON') await salesCrm.closeLead(sql, scope, visit.lead_id, { outcome: 'WON', notes: 'Field visit won' });
-      else if (stage === 'LOST') await salesCrm.closeLead(sql, scope, visit.lead_id, { outcome: 'LOST', reason_code: 'OTHER', notes: body.lost_reason || 'Field visit lost' });
+      else if (stage === 'LOST') await salesCrm.closeLead(sql, scope, visit.lead_id, { outcome: 'LOST', reason_code: 'OTHER', notes: visit.lost_reason });
       else if (stage && stage !== 'VISITED_FOLLOWUP') await salesCrm.moveStage(sql, scope, visit.lead_id, { to_code: stage });
-      await salesCrm.logActivity(sql, scope, visit.lead_id, { activity_type: 'VISIT', notes: `Field visit ${outcome} (${duration} min)`, contact_outcome: 'CONNECTED' });
-    } catch (e) { /* pipeline sync must not destroy visit record */ }
+      await salesCrm.logActivity(sql, scope, visit.lead_id, { activity_type: 'VISIT', notes: `Field visit ${outcome || 'completed'}`, contact_outcome: 'CONNECTED' });
+    } catch { /* Pipeline sync must not destroy the saved visit. */ }
   }
-  if (visit.school_account_id) {
-    await sql`INSERT INTO school_sales_profiles (account_id, visit_count, last_visit_at)
-      VALUES (${visit.school_account_id}, 1, now())
-      ON CONFLICT (account_id) DO UPDATE SET visit_count = school_sales_profiles.visit_count + 1, last_visit_at = now(), updated_at = now()`;
-  }
-  const [done] = await sql`SELECT * FROM sales_visits WHERE id = ${visitId}`;
-  return done;
+  return visit;
 }
 
 async function todaySummary(sql, scope) {
@@ -557,17 +596,15 @@ function publicHomeBase(row, { revealCoordinates }) {
 async function ensurePlanDay(sql, scope, date) {
   const executiveId = scope.founderId;
   const today = kolkataDate(0);
-  const latest = kolkataDate(14);
+  const latest = kolkataDate(90);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < today || date > latest) {
-    throw new CrmError(400, 'Plan a date from today through the next 14 days', 'VALIDATION');
+    throw new CrmError(400, 'Plan a date from today through the next 90 days', 'VALIDATION');
   }
-  const [existing] = await sql`SELECT * FROM sales_field_days WHERE executive_id = ${executiveId} AND date = ${date}`;
-  if (existing) return existing;
-  const [row] = await sql`
-    INSERT INTO sales_field_days (executive_id, executive_name, date, status, started_at, client_key)
-    VALUES (${executiveId}, ${scope.actor?.fullName || scope.actor?.email || null}, ${date}, 'PLANNED', NULL, ${`plan:${executiveId}:${date}`})
-    RETURNING *`;
-  return row;
+  await sql`INSERT INTO sales_field_days (executive_id,executive_name,date,status,started_at,client_key)
+    VALUES (${executiveId},${scope.actor?.fullName || scope.actor?.email || null},${date},'PLANNED',NULL,${`plan:${executiveId}:${date}`})
+    ON CONFLICT(executive_id,date) DO NOTHING`;
+  const [day] = await sql`SELECT * FROM sales_field_days WHERE executive_id=${executiveId} AND date=${date} FOR UPDATE`;
+  return day;
 }
 
 async function searchSchoolsForPlan(sql, query, territoryOwner = null) {
@@ -628,7 +665,6 @@ async function addPlanStop(sql, scope, body = {}) {
   if (day.status === 'COMPLETED' || (scope.territory && day.territory_activity === 'OFFICE')) {
     throw new CrmError(400, 'Choose an open field day for this stop', 'IMMUTABLE');
   }
-  if (scope.territory) await sql`SELECT id FROM sales_field_days WHERE id=${day.id} FOR UPDATE`;
   if (!body.school_account_id) throw new CrmError(400, 'Choose a school from search', 'VALIDATION');
   const [school] = await sql`
     SELECT a.id, a.name, a.phone, p.locality_raw, p.city_raw, p.district_raw
@@ -693,7 +729,10 @@ async function getVisit(sql, scope, visitId) {
   if (scope.kind !== 'platform' && visit.executive_id !== scope.founderId) {
     throw new CrmError(403, 'Access denied', 'FORBIDDEN');
   }
-  return visit;
+  const contacts = visit.school_account_id ? await sql`
+    SELECT id,full_name,role_title FROM crm_contacts WHERE account_id=${visit.school_account_id}
+      AND archived_at IS NULL ORDER BY is_primary DESC,created_at DESC LIMIT 25` : [];
+  return { ...visit, contacts };
 }
 
 module.exports = {

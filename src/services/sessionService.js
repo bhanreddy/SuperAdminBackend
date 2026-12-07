@@ -4,7 +4,7 @@ const sql = require('../config/db');
 const { JWT_SECRET, JWT_ISSUER, JWT_AUDIENCE } = require('../middleware/rbac');
 
 const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
-const REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
+const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60;
 
 function hashRefreshToken(token) {
   return crypto.createHash('sha256').update(token).digest('hex');
@@ -56,7 +56,7 @@ async function createSession(user, { ipAddress = null, userAgent = null } = {}) 
 async function rotateSession(refreshToken, { ipAddress = null, userAgent = null } = {}) {
   const refreshHash = hashRefreshToken(refreshToken);
   const [current] = await sql`
-    SELECT s.id, s.user_id, u.email, u.full_name, u.employee_id, u.role,
+    SELECT s.id AS session_id, u.id, u.email, u.full_name, u.employee_id, u.role,
            u.status, u.token_version
     FROM internal_user_sessions s
     JOIN internal_users u ON u.id = s.user_id
@@ -71,12 +71,18 @@ async function rotateSession(refreshToken, { ipAddress = null, userAgent = null 
   const [updated] = await sql`
     UPDATE internal_user_sessions
     SET refresh_token_hash = ${hashRefreshToken(nextRefreshToken)},
+        expires_at = CASE
+          WHEN expires_at = created_at + INTERVAL '168 hours'
+          THEN created_at + (${REFRESH_TOKEN_TTL_SECONDS} * INTERVAL '1 second')
+          ELSE expires_at
+        END,
         last_used_at = NOW(),
         created_ip = COALESCE(${ipAddress}, created_ip),
         user_agent = COALESCE(${userAgent}, user_agent)
-    WHERE id = ${current.id}
+    WHERE id = ${current.session_id}
       AND refresh_token_hash = ${refreshHash}
       AND revoked_at IS NULL
+      AND expires_at > NOW()
     RETURNING id, expires_at
   `;
   if (!updated) return null;

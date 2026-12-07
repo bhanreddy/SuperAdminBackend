@@ -6,11 +6,13 @@ const { indianMobile } = require('./territorySource');
 const { normalizeContact, normalizeSchool } = require('./normalization');
 const { addNormalizedContact, maybeEnquiry } = require('./prospects');
 const { scheduleDemo } = require('./salesCrm');
+const { prepareSchoolVisit, scheduleSchoolRevisit } = require('./schoolVisitForm');
 
 const BAD_INPUT = 'TERRITORY_VALIDATION';
 const ISSUE_REASONS = ['WRONG_PIN','DUPLICATE','CLOSED','MOVED','OTHER'];
 const OUTREACH_RESULTS = ['SENT_MANUALLY','REPLIED','NO_REPLY','WRONG_NUMBER','OPTED_OUT'];
 const VISIT_OUTCOMES = ['VISITED','INTERESTED','NOT_INTERESTED','DM_UNAVAILABLE','FOLLOW_UP_REQUIRED','DEMO_COMPLETED','REVISIT_REQUIRED'];
+const TERRITORY_VISIT_FILTERS = [...VISIT_OUTCOMES, 'PROPOSAL_REQUESTED', 'PILOT_REQUESTED'];
 
 function required(condition, message) {
   if (!condition) throw new CrmError(422, message, BAD_INPUT);
@@ -110,7 +112,7 @@ async function listSchools(sql, scope, query) {
   const cluster = note(query.cluster, 120);
   const priority = note(query.priority, 1);
   const outcome = note(query.outcome, 25);
-  required(!outcome || outcome === 'NO_VISIT' || VISIT_OUTCOMES.includes(outcome), 'Choose a valid visit outcome filter');
+  required(!outcome || outcome === 'NO_VISIT' || TERRITORY_VISIT_FILTERS.includes(outcome), 'Choose a valid visit outcome filter');
   const after = note(query.after, 100);
   const limit = query.limit == null ? 40 : decimal(query.limit, 'page size', 1, 100);
   required(Number.isInteger(limit), 'Use a whole page size');
@@ -146,7 +148,7 @@ async function getSchool(sql, scope, accountId) {
       SELECT id,full_name,role_title,phone,email,preferred_channel,do_not_contact FROM crm_contacts
       WHERE account_id=${accountId} AND archived_at IS NULL ORDER BY is_primary DESC, created_at DESC LIMIT 25`;
     const visits = await tx`
-      SELECT id,checkin_at,checkout_at,status,visit_outcome,verification_status,notes,contact_name
+      SELECT id,checkin_at,checkout_at,status,visit_outcome,verification_status,notes,contact_name,visit_form
       FROM sales_visits WHERE school_account_id=${accountId} AND status IN ('CHECKED_IN','IN_PROGRESS','COMPLETED')
       ORDER BY checkin_at DESC LIMIT 25`;
     const events = await tx`
@@ -187,8 +189,13 @@ async function today(sql, scope) {
       FROM sales_followups f JOIN owned s ON s.account_id=f.account_id
       WHERE f.status IN ('OPEN','BREACHED') AND f.due_at<now() AND (${scope.manager} OR f.executive_id=${scope.executiveId})
       UNION ALL
-      SELECT 'APPOINTMENT', 2, s.*, v.id, v.appointment_at, NULL::text FROM sales_visits v JOIN owned s ON s.account_id=v.school_account_id
-      WHERE v.status='PLANNED' AND v.territory_confirmed_at IS NOT NULL AND v.appointment_at>=now()
+      SELECT 'APPOINTMENT', 2, s.*, v.id,
+        CASE WHEN v.territory_confirmed_at IS NULL THEN v.revisit_reminder_at ELSE v.appointment_at END,
+        CASE WHEN v.territory_confirmed_at IS NULL THEN 'Planned revisit' END
+      FROM sales_visits v JOIN owned s ON s.account_id=v.school_account_id
+      JOIN sales_field_days day ON day.id=v.field_day_id
+      WHERE v.status='PLANNED' AND ((v.territory_confirmed_at IS NOT NULL AND v.appointment_at>=now())
+        OR (v.revisit_reminder_at IS NOT NULL AND day.date>=${date}::date))
         AND (${scope.manager} OR v.executive_id=${scope.executiveId})
       UNION ALL
       SELECT 'APPOINTMENT', 2, s.*, d.id,d.starts_at,'SchoolIMS demo' FROM crm_demos d
@@ -353,13 +360,13 @@ async function logVisit(sql, scope, accountId, body) {
     throw new CrmError(403, 'This offline visit belongs to another signed-in account', 'DRAFT_OWNER_MISMATCH');
   }
   const outcome = body.outcome;
-  required(VISIT_OUTCOMES.includes(outcome), 'Choose the visit outcome');
+  required(body.visit_form != null || VISIT_OUTCOMES.includes(outcome), 'Choose the visit outcome');
   const key = clientKey(body.client_key);
   const performedAt = body.event_time ? instant(body.event_time) : new Date().toISOString();
   const elapsed = Date.now() - Date.parse(performedAt);
   required(elapsed >= -60_000 && elapsed <= 7 * 86400_000, 'Visit time must be within the last seven days');
   const action = note(body.next_action, 160);
-  const needsFollowup = ['INTERESTED','DM_UNAVAILABLE','FOLLOW_UP_REQUIRED','DEMO_COMPLETED','REVISIT_REQUIRED'].includes(outcome);
+  const needsFollowup = body.visit_form == null && ['INTERESTED','DM_UNAVAILABLE','FOLLOW_UP_REQUIRED','DEMO_COMPLETED','REVISIT_REQUIRED'].includes(outcome);
   const followAt = body.follow_at ? instant(body.follow_at) : null;
   required(!needsFollowup || (action && followAt && followAt > performedAt), 'Enter a next action and a follow-up time after the visit');
   const point = body.gps ? coords(body.gps) : null;
@@ -406,37 +413,53 @@ async function logVisit(sql, scope, accountId, body) {
       throw new CrmError(409, 'Start the approved field day before recording route visits.', 'FIELD_DAY_NOT_STARTED');
     }
     const [lead] = await tx`SELECT id FROM enquiries WHERE account_id=${accountId} AND assigned_to=${school.owner_founder_id} AND outcome='OPEN' ORDER BY created_at LIMIT 1`;
-    const CRMOutcome = outcome === 'VISITED' ? null : outcome;
-    const { priority, reasons } = scoreQualification(qualification);
+    const principal = school.data?.Principal === 'Not publicly available' ? null : school.data?.Principal;
+    const form = body.visit_form == null ? null : await prepareSchoolVisit(tx, body.visit_form, accountId,
+      { visitDate: date, today: kolkataDate(), latest: kolkataDate(90), principal });
+    const CRMOutcome = form ? form.outcome : outcome === 'VISITED' ? null : outcome;
+    const details = form ? form.qualification : qualification;
+    const met = form ? form.contactName : contactName;
+    const visitNotes = form ? form.reason || notes : notes;
+    const followup = form ? form.followup : followAt && action ? { action, due_at: followAt, notes } : null;
+    const formData = form ? tx.json(form.form) : null;
+    const { priority, reasons } = scoreQualification(details);
     const [visit] = planned
       ? await tx`UPDATE sales_visits SET status='COMPLETED',checkin_at=${performedAt},checkout_at=${performedAt},visit_outcome=${CRMOutcome},
           checkin_lat=${point?.lat ?? null},checkin_lng=${point?.lng ?? null},gps_accuracy=${accuracy},
           verification_status=${verification},proximity_distance_m=${distance},remote_reason=${fallbackReason},
-          contact_name=COALESCE(${contactName},contact_name),notes=${notes},qualification=${tx.json(qualification)},
+          contact_name=CASE WHEN ${Boolean(form)} THEN ${met}::text ELSE COALESCE(${met},contact_name) END,
+          notes=${visitNotes},qualification=${tx.json(details)},visit_form=${formData},
           priority=${priority},priority_reasons=${tx.json(reasons)},lead_id=COALESCE(lead_id,${lead?.id || null}),updated_at=now()
           WHERE id=${planned.id} RETURNING id,status,visit_outcome`
       : await tx`INSERT INTO sales_visits(executive_id,field_day_id,school_account_id,lead_id,status,planned,unplanned,sequence_number,
           checkin_at,checkout_at,visit_outcome,checkin_lat,checkin_lng,gps_accuracy,verification_status,proximity_distance_m,remote_reason,
-          contact_name,notes,qualification,priority,priority_reasons,client_key)
+          contact_name,notes,qualification,visit_form,priority,priority_reasons,client_key)
           SELECT ${executiveId},${day.id},${accountId},${lead?.id || null},'COMPLETED',false,true,COALESCE(max(sequence_number),0)+1,
           ${performedAt},${performedAt},${CRMOutcome},${point?.lat ?? null},${point?.lng ?? null},${accuracy},${verification},${distance},
-          ${fallbackReason},${contactName},${notes},${tx.json(qualification)},${priority},${tx.json(reasons)},${`territory:${scope.actor.id}:${key}`}
+          ${fallbackReason},${met},${visitNotes},${tx.json(details)},${formData},${priority},${tx.json(reasons)},${`territory:${scope.actor.id}:${key}`}
           FROM sales_visits WHERE field_day_id=${day.id} RETURNING id,status,visit_outcome`;
-    if (followAt && action) {
+    if (followup) {
       await tx`INSERT INTO sales_followups(visit_id,account_id,lead_id,executive_id,action,due_at,contact_name,notes)
-        VALUES (${visit.id},${accountId},${lead?.id || null},${executiveId},${action},${followAt},${contactName},${notes})`;
+        VALUES (${visit.id},${accountId},${lead?.id || null},${executiveId},${followup.action},${followup.due_at},${met},${followup.notes || null})`;
     }
     await tx`INSERT INTO sales_visit_events(visit_id,event_type,label,actor_id,metadata)
-      VALUES (${visit.id},'COMPLETED','Visit logged',${scope.actor.id},${tx.json({ outcome, verification, capture_time: captureTime })})`;
-    await tx`UPDATE sales_field_days SET visited_count=visited_count+1,
+      VALUES (${visit.id},'COMPLETED','Visit logged',${scope.actor.id},${tx.json({ outcome: CRMOutcome || 'VISITED', verification, capture_time: captureTime })})`;
+    await tx`UPDATE sales_field_days SET visited_count=visited_count+1,demo_count=demo_count+${form?.form.outcome === 'DEMO' ? 1 : 0},
       status=CASE WHEN status='PLANNED' THEN 'ACTIVE' ELSE status END,
       started_at=COALESCE(started_at,${performedAt}),updated_at=now() WHERE id=${day.id}`;
     await tx`INSERT INTO school_sales_profiles(account_id,visit_count,last_visit_at) VALUES (${accountId},1,${performedAt})
       ON CONFLICT(account_id) DO UPDATE SET visit_count=school_sales_profiles.visit_count+1,
       last_visit_at=GREATEST(school_sales_profiles.last_visit_at,EXCLUDED.last_visit_at),updated_at=now()`;
+    const loggedOutcome = CRMOutcome || 'VISITED';
     await tx`INSERT INTO crm_activities(activity_type,account_id,enquiry_id,actor_id,summary,details,occurred_at)
-      VALUES ('VISIT',${accountId},${lead?.id || null},${scope.actor.id},'School visit logged',${tx.json({ visit_id: visit.id, outcome })},${performedAt})`;
-    await writeEvent(tx, scope, accountId, 'VISIT_LOGGED', { visit_id: visit.id, outcome, follow_at: followAt }, key);
+      VALUES ('VISIT',${accountId},${lead?.id || null},${scope.actor.id},'School visit logged',
+        ${tx.json({ visit_id: visit.id, outcome: loggedOutcome })},${performedAt})`;
+    if (form) await scheduleSchoolRevisit(tx, { ...visit, executive_id: executiveId, school_account_id: accountId,
+      lead_id: lead?.id || null, contact_name: met, priority }, form.form.next_visit_date, scope.actor, true);
+    await writeEvent(tx, scope, accountId, 'VISIT_LOGGED', {
+      visit_id: visit.id, outcome: loggedOutcome, follow_at: followup?.due_at || null,
+      ...(form ? { next_visit_date: form.form.next_visit_date } : {}),
+    }, key);
     return visit;
   });
 }
@@ -540,7 +563,7 @@ async function transfer(sql, schoolSql, scope, accountId, body) {
     if (!destination) throw new CrmError(422, 'The receiving rep has no confirmed territory', 'BAD_REP_BINDINGS');
     if (destination.owner_id === school.owner_founder_id) return { changed: false };
     const stops = await tx`
-      SELECT v.id,v.field_day_id,d.date::text AS date,v.appointment_at FROM sales_visits v JOIN sales_field_days d ON d.id=v.field_day_id
+      SELECT v.id,v.field_day_id,d.date::text AS date,v.appointment_at,v.revisit_reminder_at,v.revisit_reminded_at FROM sales_visits v JOIN sales_field_days d ON d.id=v.field_day_id
       WHERE v.school_account_id=${accountId} AND v.status='PLANNED' AND d.date>=${kolkataDate()}::date
       ORDER BY d.date,v.id FOR UPDATE OF v`;
     await tx`UPDATE crm_accounts SET owner_founder_id=${destination.owner_id},updated_at=now() WHERE id=${accountId}`;
@@ -558,6 +581,9 @@ async function transfer(sql, schoolSql, scope, accountId, body) {
       if (day.status === 'COMPLETED') throw new CrmError(409, 'The receiving rep already closed a day with a transferred stop', 'TRANSFER_DAY_CLOSED');
       const [duplicate] = await tx`SELECT id FROM sales_visits WHERE field_day_id=${day.id} AND school_account_id=${accountId} AND id<>${stop.id} AND status<>'SKIPPED' LIMIT 1`;
       if (duplicate) {
+        if (stop.revisit_reminder_at && !stop.revisit_reminded_at) {
+          await tx`UPDATE sales_visits SET revisit_reminder_at=COALESCE(revisit_reminder_at,${stop.revisit_reminder_at}) WHERE id=${duplicate.id}`;
+        }
         await tx`UPDATE sales_visits SET status='SKIPPED',updated_at=now() WHERE id=${stop.id}`;
       } else {
         const [position] = await tx`SELECT COALESCE(max(sequence_number),0)+1 AS number FROM sales_visits WHERE field_day_id=${day.id}`;

@@ -4,12 +4,15 @@ const { createNotificationService } = require("./service");
 const { createNotificationWorker } = require("./worker");
 const providers = createProviders();
 const config = require("../../config/env");
-const bridge = config.crmDatabaseUrl
-  ? require("./crmBridge").createCrmNotificationBridge(
-      sql,
-      require("../../config/crmDb"),
-    )
-  : null;
+const crmSql = config.crmDatabaseUrl ? require("../../config/crmDb") : null;
+const { createCrmNotificationBridge, createVisitReminderBridge } = require("./crmBridge");
+const copyEvents = crmSql && createCrmNotificationBridge(sql, crmSql);
+const copyReminders = crmSql && createVisitReminderBridge(sql, crmSql);
+const bridge = crmSql ? async () => {
+  const results = await Promise.allSettled([copyEvents(), copyReminders()]);
+  const failed = results.find((result) => result.status === "rejected");
+  if (failed) throw failed.reason;
+} : null;
 module.exports = {
   service: createNotificationService(sql, providers.capabilities),
   worker: createNotificationWorker(sql, providers, bridge),

@@ -305,3 +305,105 @@ test('territory import, private HTTP access, visit replay, route release and ass
   assert.equal((await request('operator','/territory/management/report')).status,200);
   assert.equal((await request('operator','/territory/management/export')).status,200);
 });
+
+test('school visit selections, scheduling, rollback, and rep-only reminders work in both workspaces', { timeout: 30000 }, async (t) => {
+  const crm = await database(t);
+  const directory = await database(t);
+  Object.assign(process.env, {
+    SCHOOL_DATABASE_URL: directory.url, CRM_DATABASE_URL: crm.url,
+    SCHOOL_SUPABASE_URL: 'http://127.0.0.1:9', SCHOOL_SUPABASE_ANON_KEY: 'test-anon',
+    SCHOOL_SUPABASE_SERVICE_ROLE_KEY: 'test-service', SCHOOL_SUPABASE_JWT_SECRET: 'school-visit-test-secret',
+    SUPERADMIN_JWT_SECRET: 'school-visit-test-secret',
+  });
+  const { applyCrmMigrations } = require('../../src/db/applyCrmMigrations');
+  const field = require('../../src/services/crm/fieldVisits');
+  const territory = require('../../src/services/crm/territory');
+  const { createVisitReminderBridge } = require('../../src/services/notifications/crmBridge');
+  await crm.sql.unsafe('CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN;');
+  await applyCrmMigrations(crm.url);
+
+  const owner = randomUUID();
+  await crm.sql`INSERT INTO founders(id) VALUES (${owner})`;
+  await crm.sql`INSERT INTO crm_territory_reps(user_id,owner_id,source_label) VALUES (${IDS.Naveen},${owner},'Naveen')`;
+  const [{ id: fieldSchool }, { id: territorySchool }] = await crm.sql`
+    INSERT INTO crm_accounts(name,account_type,vertical,lifecycle_stage,owner_founder_id)
+    VALUES ('Field campus','PROSPECT','SCHOOL','LEAD',NULL), ('Territory campus','PROSPECT','SCHOOL','LEAD',${owner}) RETURNING id`;
+  await crm.sql`INSERT INTO crm_territory_schools(source_id,account_id,school_name,district,mandal,data)
+    VALUES ('territory-test',${territorySchool},'Territory campus','District','Mandal',${crm.sql.json({ Principal: 'Published principal' })})`;
+  const [{ id: contact }] = await crm.sql`INSERT INTO crm_contacts(account_id,full_name,role_title)
+    VALUES (${fieldSchool},'Office contact','Administrator') RETURNING id`;
+  const date = field.kolkataDate(2);
+  const answers = {
+    outcome: 'DEMO', met_contact_id: contact, approval: 'NOT_MET', approver_role: 'OWNER',
+    needs: ['FEES', 'TRANSPORT'], brochure_interests: ['COPILOT', 'LIVE_BUS'], erp: 'YES', vendor: 'EDUNEXT',
+    improvement: 'INTEGRATION', timing: 'NEXT_TERM', reason: 'CONTRACT',
+    next_action: 'PROPOSAL', followup_date: field.kolkataDate(1), next_visit_date: date,
+  };
+  const fieldScope = { kind: 'owner', founderId: IDS.Arun, actor: { id: IDS.Arun } };
+  const territoryScope = { kind: 'owner', manager: false, ownerId: owner, executiveId: IDS.Naveen, actor: { id: IDS.Naveen } };
+  const fieldVisit = await field.checkIn(crm.sql, fieldScope, {
+    school_account_id: fieldSchool, remote_reason: 'GPS unavailable', client_key: 'checkin-school-form-test',
+  });
+  assert.ok(fieldVisit.checkin_at);
+  const unavailableDate = field.kolkataDate(3);
+  await crm.sql`INSERT INTO sales_field_days (executive_id,date,status,client_key)
+    VALUES (${IDS.Arun},${unavailableDate},'COMPLETED','closed-test-day')`;
+  await assert.rejects(field.completeVisit(crm.sql, fieldScope, fieldVisit.id, {
+    visit_form: { ...answers, next_visit_date: unavailableDate },
+  }), { code: 'REVISIT_DAY_UNAVAILABLE' });
+  assert.equal((await field.getVisit(crm.sql, fieldScope, fieldVisit.id)).status, 'CHECKED_IN');
+  assert.equal((await field.listFollowups(crm.sql, fieldScope)).length, 0);
+
+  await field.completeVisit(crm.sql, fieldScope, fieldVisit.id, { visit_form: answers });
+  await field.completeVisit(crm.sql, fieldScope, fieldVisit.id, { visit_form: answers });
+  const checked = await field.getVisit(crm.sql, fieldScope, fieldVisit.id);
+  assert.equal(checked.contact_name, 'Office contact');
+  for (const [key, value] of Object.entries(answers)) assert.deepEqual(checked.visit_form[key], value);
+  assert.equal((await field.listFollowups(crm.sql, fieldScope)).length, 1);
+  const fieldPlan = await field.getPlan(crm.sql, fieldScope, date);
+  assert.equal(fieldPlan.stops.length, 1);
+  assert.equal(new Date(fieldPlan.stops[0].revisit_reminder_at).toISOString(), `${date}T02:30:00.000Z`);
+
+  const territoryPayload = {
+    client_key: 'territory-school-form-test', location_note: 'GPS unavailable',
+    visit_form: { ...answers, met_contact_id: undefined, met_role: 'PRINCIPAL', next_action: 'REVISIT' },
+  };
+  await assert.rejects(territory.logVisit(crm.sql, territoryScope, territorySchool, {
+    ...territoryPayload, visit_form: answers,
+  }), { code: 'VISIT_FORM_VALIDATION' });
+  const logged = await territory.logVisit(crm.sql, territoryScope, territorySchool, territoryPayload);
+  assert.equal((await territory.logVisit(crm.sql, territoryScope, territorySchool, territoryPayload)).id, logged.id);
+  const schoolRecord = await territory.getSchool(crm.sql, territoryScope, territorySchool);
+  assert.equal(schoolRecord.visits[0].contact_name, 'Published principal');
+  assert.deepEqual(schoolRecord.visits[0].visit_form.brochure_interests, answers.brochure_interests);
+  assert.equal(schoolRecord.followups.length, 0);
+  const territoryPlan = await field.getPlan(crm.sql, { founderId: IDS.Naveen }, date);
+  assert.equal(territoryPlan.stops.length, 1);
+  assert.equal(territoryPlan.day.territory_activity, 'FIELD');
+
+  await directory.sql.unsafe(`
+    CREATE TABLE internal_users(id uuid PRIMARY KEY,auth_user_id uuid,status text);
+    CREATE TABLE founders(id uuid PRIMARY KEY,user_id uuid);
+    CREATE TABLE superadmin_notification_events(source_key text PRIMARY KEY,channel text,kind text,title text,
+      body text,audience jsonb,action_path text,expires_at timestamptz)
+  `);
+  await directory.sql`INSERT INTO internal_users VALUES
+    (${IDS.Arun},NULL,'ACTIVE'),(${IDS.Naveen},NULL,'ACTIVE'),(${IDS.operator},NULL,'ACTIVE')`;
+  const copyReminders = createVisitReminderBridge(directory.sql, crm.sql);
+  assert.equal(await copyReminders(), 0);
+  // Advance the stop dates and reminder times in the test database only.
+  await crm.sql`UPDATE sales_visits SET revisit_reminder_at=now()-interval '1 minute' WHERE id IN
+    (${fieldPlan.stops[0].id},${territoryPlan.stops[0].id})`;
+  // Today's original field days already exist, so move the stops onto them.
+  await crm.sql`UPDATE sales_visits v SET field_day_id=d.id FROM sales_field_days d
+    WHERE v.id IN (${fieldPlan.stops[0].id},${territoryPlan.stops[0].id}) AND d.executive_id=v.executive_id
+      AND d.date=${field.kolkataDate()}`;
+  assert.equal(await copyReminders(), 2);
+  assert.equal(await copyReminders(), 0);
+  const events = await directory.sql`SELECT * FROM superadmin_notification_events ORDER BY body`;
+  assert.deepEqual(events.map((event) => event.audience), [
+    { mode: 'direct', user_ids: [IDS.Arun] }, { mode: 'direct', user_ids: [IDS.Naveen] },
+  ]);
+  assert.equal(events[0].action_path, `/field/visit/${fieldPlan.stops[0].id}`);
+  assert.equal(events[1].action_path, `/territory/school/${territorySchool}?panel=visit`);
+});

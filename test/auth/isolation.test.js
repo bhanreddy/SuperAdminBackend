@@ -69,6 +69,39 @@ test('wrong-audience internal tokens cannot fall back to legacy authentication',
   const token = jwt.sign({ ...payload, aud: 'different-application' }, SECRET);
   assert.equal((await get('/profile', token)).status, 401);
 });
+test('refresh preserves identity and the original 30-day deadline while rotating credentials', async () => {
+  const current = await createSession(employee);
+  const claims = jwt.decode(current.access_token);
+  const [stored] = await sql`SELECT created_at, expires_at FROM internal_user_sessions WHERE id = ${claims.sid}`;
+  assert.equal(stored.expires_at - stored.created_at, 30 * 24 * 60 * 60 * 1000);
+  assert.equal(current.expires_in, 15 * 60);
+
+  const refresh = (token) => request(app).post('/api/super-admin/auth/refresh').send({ refresh_token: token });
+  const { status, body } = await refresh(current.refresh_token);
+  assert.equal(status, 200);
+  assert.notEqual(body.refresh_token, current.refresh_token);
+  assert.equal(body.refresh_expires_at, stored.expires_at.toISOString());
+  assert.equal(jwt.decode(body.access_token).sid, claims.sid);
+  assert.equal(jwt.decode(body.access_token).sub, employee.id);
+  assert.equal((await get('/api/super-admin/auth/me', body.access_token)).body.user.id, employee.id);
+  assert.equal((await refresh(current.refresh_token)).status, 401);
+  assert.equal((await request(app).post('/api/super-admin/auth/logout').set('Authorization', `Bearer ${body.access_token}`)).status, 200);
+  assert.equal((await refresh(body.refresh_token)).status, 401);
+});
+test('still-valid seven-day sessions receive the new deadline, while expired sessions stay expired', async () => {
+  const current = await createSession(employee);
+  const { sid } = jwt.decode(current.access_token);
+  const [stored] = await sql`
+    UPDATE internal_user_sessions SET expires_at = created_at + INTERVAL '168 hours'
+    WHERE id = ${sid} RETURNING created_at
+  `;
+  const refresh = (token) => request(app).post('/api/super-admin/auth/refresh').send({ refresh_token: token });
+  const renewed = await refresh(current.refresh_token);
+  assert.equal(renewed.status, 200);
+  assert.equal(Date.parse(renewed.body.refresh_expires_at) - stored.created_at.getTime(), 30 * 24 * 60 * 60 * 1000);
+  await sql`UPDATE internal_user_sessions SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ${sid}`;
+  assert.equal((await refresh(renewed.body.refresh_token)).status, 401);
+});
 test('revoked sessions and token-version changes immediately reject an otherwise valid JWT', async () => {
   const payload = jwt.decode(session.access_token);
   await sql`UPDATE internal_user_sessions SET revoked_at=now() WHERE id=${payload.sid}`;
