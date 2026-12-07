@@ -66,12 +66,16 @@ function httpsUrl(value) {
   throw new CrmError(422, 'Enter an HTTPS evidence link', BAD_INPUT);
 }
 
+async function territoryRep(sql, userId) {
+  const [rep] = await sql`SELECT user_id,owner_id,source_label FROM crm_territory_reps WHERE user_id=${userId}`;
+  return rep;
+}
+
 async function territoryScope(sql, user, admin) {
-  const platform = user.isFounder && admin?.isSuperAdmin === true;
-  const manager = platform || user.permissions?.includes('territory.manage');
-  const [rep] = user.role === 'TERRITORY_SUPER_ADMIN'
-    ? await sql`SELECT * FROM crm_territory_reps WHERE user_id=${user.id}`
-    : [];
+  const platform = Boolean(user.isFounder && admin?.isSuperAdmin);
+  const rep = platform || user.role === 'TERRITORY_SUPER_ADMIN'
+    ? await territoryRep(sql, user.id) : null;
+  const manager = !rep && (platform || Boolean(user.permissions?.includes('territory.manage')));
   if (!manager && !rep) throw new CrmError(403, 'A confirmed territory assignment is required', 'TERRITORY_SCOPE_REQUIRED');
   return {
     kind: manager ? 'platform' : 'owner',
@@ -172,7 +176,8 @@ async function getSchool(sql, scope, accountId) {
 }
 
 async function today(sql, scope) {
-  const result = await sql`
+  const date = kolkataDate();
+  const [result] = await sql`
     WITH owned AS (
       SELECT t.account_id,t.school_name,t.mandal,t.cluster,t.priority,t.score,t.pin_state
       FROM crm_territory_schools t JOIN crm_accounts a ON a.id=t.account_id
@@ -198,8 +203,22 @@ async function today(sql, scope) {
         SELECT 1 FROM sales_visits v WHERE v.school_account_id=s.account_id AND v.status='COMPLETED'
       )
     )
-    SELECT * FROM queue ORDER BY rank,at NULLS LAST,score DESC NULLS LAST,account_id LIMIT 60`;
-  return { date: kolkataDate(), manager: scope.manager, label: scope.label, rows: result };
+    SELECT
+      (SELECT jsonb_build_object('schools',count(*)::int,
+        'verified',count(*) FILTER(WHERE pin_state='VERIFIED')::int,
+        'candidates',count(*) FILTER(WHERE pin_state='CANDIDATE')::int) FROM owned) AS campus,
+      (SELECT jsonb_build_object('overdue',count(*) FILTER(WHERE kind='OVERDUE')::int,
+        'appointments',count(*) FILTER(WHERE kind='APPOINTMENT')::int,
+        'first_contacts',count(*) FILTER(WHERE kind='FIRST_CONTACT')::int) FROM queue) AS workload,
+      COALESCE((SELECT jsonb_agg(to_jsonb(q) ORDER BY rank,at NULLS LAST,score DESC NULLS LAST,account_id,id)
+        FROM (SELECT * FROM queue ORDER BY rank,at NULLS LAST,score DESC NULLS LAST,account_id,id LIMIT 60) q),'[]') AS rows,
+      (SELECT jsonb_build_object('id',d.id,'date',d.date::text,'hub',d.territory_hub,
+        'stops',d.planned_count,'released',t.released_at IS NOT NULL)
+        FROM sales_field_days d LEFT JOIN crm_territory_trips t ON t.field_day_id=d.id
+        WHERE d.territory_activity='FIELD' AND d.date>=${date}::date
+          AND d.status='PLANNED' AND d.executive_id=${scope.executiveId}
+        ORDER BY d.date LIMIT 1) AS next_field_day`;
+  return { date, manager: scope.manager, label: scope.label, ...result };
 }
 
 async function writeEvent(tx, scope, accountId, kind, details, key = null) {
@@ -496,8 +515,9 @@ async function transfer(sql, schoolSql, scope, accountId, body) {
   const target = uuid(body.executive_id);
   const reason = note(body.reason);
   required(reason, 'Enter the transfer reason');
-  const [active] = await schoolSql`SELECT id FROM internal_users WHERE id=${target} AND status='ACTIVE' AND role='TERRITORY_SUPER_ADMIN'`;
-  if (!active) throw new CrmError(422, 'The receiving rep must have an active scoped account', 'BAD_REP_BINDINGS');
+  const [active] = await schoolSql`SELECT id FROM internal_users WHERE id=${target} AND status='ACTIVE'
+    AND role IN ('TERRITORY_SUPER_ADMIN','FOUNDER','SUPER_ADMIN')`;
+  if (!active) throw new CrmError(422, 'The receiving rep must have an active territory account', 'BAD_REP_BINDINGS');
   return sql.begin(async (tx) => {
     await tx`SELECT pg_advisory_xact_lock(hashtext('schoolims-territory-transfer')::bigint)`;
     const school = await schoolFor(tx, scope, accountId, true);
@@ -541,5 +561,5 @@ async function transfer(sql, schoolSql, scope, accountId, body) {
 
 module.exports = {
   required, uuid, note, decimal, optionalDecimal, dateOnly, instant, clientKey, coords, httpsUrl,
-  territoryScope, managerOnly, schoolFor, listSchools, getSchool, today, schoolEvent, setPin, logVisit, addContact, completeFollowup, bookDemo, transfer,
+  territoryRep, territoryScope, managerOnly, schoolFor, listSchools, getSchool, today, schoolEvent, setPin, logVisit, addContact, completeFollowup, bookDemo, transfer,
 };

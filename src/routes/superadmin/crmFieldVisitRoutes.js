@@ -44,14 +44,21 @@ router.use(authenticateUser);
 const guard = (handler) => async (req, res) => {
   try {
     let scope;
-    if (req.user.role === 'TERRITORY_SUPER_ADMIN') {
-      const territory = await territoryScope(crmSql, req.user, req.superAdmin);
-      const reads = new Set(['/plan', '/schools/search']);
-      const allowed = req.method === 'GET' && reads.has(req.path) ||
+    const scopedRole = req.user.role === 'TERRITORY_SUPER_ADMIN';
+    const territory = scopedRole || req.user.isFounder
+      ? await territoryScope(crmSql, req.user, req.superAdmin) : null;
+    if (territory?.ownerId) {
+      const planning = req.method === 'GET' && ['/plan', '/schools/search'].includes(req.path) ||
         req.method === 'POST' && req.path === '/plan/stops' ||
         req.method === 'DELETE' && /^\/plan\/stops\/[^/]+$/.test(req.path);
-      if (!allowed) throw new CrmError(403, 'Open My Territory for field activity and reports', 'USE_TERRITORY_WORKSPACE');
-      scope = { kind: 'owner', actor: territory.actor, founderId: territory.executiveId, territory };
+      if (planning) {
+        scope = { kind: 'owner', actor: territory.actor, founderId: territory.executiveId, territory };
+      } else {
+        if (scopedRole || req.method !== 'GET') {
+          throw new CrmError(403, 'Open My Territory to record field activity', 'USE_TERRITORY_WORKSPACE');
+        }
+        scope = fieldScope(req.user);
+      }
     } else {
       scope = fieldScope(req.user);
     }

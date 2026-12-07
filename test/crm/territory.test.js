@@ -108,7 +108,8 @@ test('territory import, private HTTP access, visit replay, route release and ass
     CREATE TABLE founders(id uuid PRIMARY KEY,user_id uuid,is_active boolean,full_name text,email text);
   `);
   for (const [name,id] of Object.entries(IDS)) {
-    await directory.sql`INSERT INTO internal_users(id,full_name,email,role,status) VALUES (${id},${name},${name+'@example.test'},'SUPER_ADMIN','ACTIVE')`;
+    await directory.sql`INSERT INTO internal_users(id,full_name,email,role,status)
+      VALUES (${id},${name},${name+'@example.test'},${name==='Kiran' ? 'FOUNDER' : 'SUPER_ADMIN'},'ACTIVE')`;
   }
   // Even a previous broad override is filtered after account scoping.
   await directory.sql`INSERT INTO internal_user_permission_overrides VALUES (${IDS.Arun},'territory.manage','GRANT'),(${IDS.Arun},'users.manage','GRANT')`;
@@ -152,6 +153,15 @@ test('territory import, private HTTP access, visit replay, route release and ass
   assert.equal((await request('Arun','/territory/management/export')).status,403);
   assert.equal((await request('Arun','/crm/accounts')).status,403);
   assert.equal((await request('Arun','/backups/stats')).status,403);
+  const founderSales = await request('Kiran','/territory/today');
+  assert.equal(founderSales.status,200,JSON.stringify(founderSales.body));
+  assert.equal(founderSales.body.manager,false);
+  assert.equal(founderSales.body.label,'Kiran');
+  assert.equal(founderSales.body.campus.schools,source.counts.Kiran);
+  assert.equal((await request('Kiran','/crm/accounts')).status,200);
+  assert.equal((await request('Kiran',`/territory/schools/${naveen.account_id}`)).status,404);
+  assert.equal((await request('Kiran','/territory/management/export')).status,403);
+  assert.equal((await request('Kiran','/field/plan/stops','POST',{school_account_id:naveen.account_id})).status,404);
   const forbidden=await request('Arun','/field/plan/stops','POST',{school_account_id:naveen.account_id});
   assert.equal(forbidden.status,404,JSON.stringify(forbidden.body));
   const { importCandidates } = require('../../src/services/crm/territoryMaps');

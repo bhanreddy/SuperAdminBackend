@@ -147,7 +147,7 @@ async function scopeDirectoryAccounts(schoolSql, actor, reps) {
     if (targets.length !== ids.length || targets.some((row) => row.status !== 'ACTIVE')) {
       throw new CrmError(409, 'A selected account is no longer active', 'BAD_REP_BINDINGS');
     }
-    const changing = targets.filter((row) => row.role !== SCOPED_ROLE).map((row) => row.id);
+    const changing = targets.filter((row) => ![SCOPED_ROLE, 'FOUNDER'].includes(row.role)).map((row) => row.id);
     if (!changing.length) return;
     if (!actor.platform) throw new CrmError(403, 'A platform administrator must scope these directory accounts first', 'PLATFORM_REQUIRED');
     const [operator] = await tx`
