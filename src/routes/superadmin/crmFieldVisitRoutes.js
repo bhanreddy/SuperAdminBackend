@@ -41,6 +41,28 @@ async function teamIdsFor(user) {
 const router = express.Router();
 router.use(authenticateUser);
 
+async function writesTerritoryActivity(req, territory) {
+  if (req.method === 'GET') return false;
+  if (/^\/day\//.test(req.path) || req.path === '/visits/check-in') {
+    const checkIn = req.path === '/visits/check-in';
+    const accountId = checkIn && req.body?.school_account_id ? uuid(req.body.school_account_id) : null;
+    const leadId = checkIn && req.body?.lead_id ? uuid(req.body.lead_id) : null;
+    const [result] = await crmSql`
+      SELECT EXISTS(SELECT 1 FROM sales_field_days WHERE executive_id=${territory.executiveId}
+        AND date=${field.kolkataDate()}::date AND territory_activity IS NOT NULL)
+        OR EXISTS(SELECT 1 FROM crm_territory_schools WHERE account_id=${accountId}::uuid
+          OR account_id=(SELECT account_id FROM enquiries WHERE id=${leadId}::uuid)) AS territory_activity`;
+    return result.territory_activity;
+  }
+  const match = /^\/visits\/([\da-f-]{36})(?:\/|$)/i.exec(req.path);
+  if (!match) return false;
+  const [visit] = await crmSql`
+    SELECT (d.territory_activity IS NOT NULL OR t.account_id IS NOT NULL) AS territory_visit
+    FROM sales_visits v JOIN sales_field_days d ON d.id=v.field_day_id
+    LEFT JOIN crm_territory_schools t ON t.account_id=v.school_account_id WHERE v.id=${uuid(match[1])}`;
+  return Boolean(visit?.territory_visit);
+}
+
 const guard = (handler) => async (req, res) => {
   try {
     let scope;
@@ -54,7 +76,7 @@ const guard = (handler) => async (req, res) => {
       if (planning) {
         scope = { kind: 'owner', actor: territory.actor, founderId: territory.executiveId, territory };
       } else {
-        if (scopedRole || req.method !== 'GET') {
+        if (scopedRole || await writesTerritoryActivity(req, territory)) {
           throw new CrmError(403, 'Open My Territory to record field activity', 'USE_TERRITORY_WORKSPACE');
         }
         scope = fieldScope(req.user);

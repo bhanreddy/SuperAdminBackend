@@ -162,6 +162,8 @@ test('territory import, private HTTP access, visit replay, route release and ass
   assert.equal((await request('Kiran',`/territory/schools/${naveen.account_id}`)).status,404);
   assert.equal((await request('Kiran','/territory/management/export')).status,403);
   assert.equal((await request('Kiran','/field/plan/stops','POST',{school_account_id:naveen.account_id})).status,404);
+  const kiran = (await request('Kiran','/territory/schools')).body.rows[0];
+  assert.equal((await request('Kiran','/field/visits/check-in','POST',{school_account_id:kiran.account_id})).status,403);
   const forbidden=await request('Arun','/field/plan/stops','POST',{school_account_id:naveen.account_id});
   assert.equal(forbidden.status,404,JSON.stringify(forbidden.body));
   const { importCandidates } = require('../../src/services/crm/territoryMaps');
