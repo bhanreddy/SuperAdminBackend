@@ -204,7 +204,7 @@ async function today(sql, scope) {
       )
     ), first_wins AS (
       SELECT DISTINCT ON (e.account_id) e.account_id,e.assigned_to,e.closed_at
-      FROM enquiries e JOIN crm_territory_schools t ON t.account_id=e.account_id
+      FROM enquiries e JOIN crm_accounts a ON a.id=e.account_id AND a.vertical='SCHOOL'
       WHERE e.outcome='WON' AND e.closed_at<=now()
       ORDER BY e.account_id,e.closed_at,e.id
     ), monthly_wins AS (

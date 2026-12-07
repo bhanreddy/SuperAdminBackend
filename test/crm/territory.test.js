@@ -167,13 +167,17 @@ test('territory import, private HTTP access, visit replay, route release and ass
   assert.equal((await request('Kiran','/field/plan/stops','POST',{school_account_id:naveen.account_id})).status,404);
   const kiran = (await request('Kiran','/territory/schools')).body.rows[0];
   const [{ owner_id: kiranOwner }] = await crm.sql`SELECT owner_id FROM crm_territory_reps WHERE user_id=${IDS.Kiran}`;
+  const [{ id: referral }] = await crm.sql`
+    INSERT INTO crm_accounts(name,account_type,vertical,lifecycle_stage,owner_founder_id)
+    VALUES ('School from a referral','PROSPECT','SCHOOL','LEAD',${kiranOwner}) RETURNING id`;
   await crm.sql`INSERT INTO enquiries(name,email,account_id,assigned_to,outcome,closed_at)
     VALUES ('First win','win@example.test',${kiran.account_id},${kiranOwner},'WON',now()),
       ('Duplicate win','duplicate@example.test',${kiran.account_id},${kiranOwner},'WON',now()),
+      ('Referral win','referral@example.test',${referral},${kiranOwner},'WON',now()),
       ('Previous month win','prior@example.test',${arun.account_id},${IDS.Arun},'WON',now()-interval '2 months'),
       ('Repeat from previous month','repeat@example.test',${arun.account_id},${IDS.Arun},'WON',now())`;
   const progress = (await request('Arun','/territory/today')).body.conversions;
-  assert.deepEqual(progress[0],{rep:'Kiran',won:1});
+  assert.deepEqual(progress[0],{rep:'Kiran',won:2});
   assert.deepEqual(progress.find(({rep})=>rep==='Arun'),{rep:'Arun',won:0});
   assert.equal((await request('Kiran','/field/visits/check-in','POST',{school_account_id:kiran.account_id})).status,403);
   const forbidden=await request('Arun','/field/plan/stops','POST',{school_account_id:naveen.account_id});
