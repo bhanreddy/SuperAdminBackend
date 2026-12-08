@@ -174,8 +174,9 @@ async function authenticateUser(req, res, next) {
       };
       if ([ROLES.CA,ROLES.CA_LEAD].includes(normRole)) {
         const path = req.originalUrl.split('?')[0].replace(/\/+$/, '');
-        const accountPath = ['/api/super-admin/auth/me', '/api/super-admin/auth/logout', '/api/super-admin/auth/change-password'].includes(path);
-        if (req.user.mustChangePassword && !accountPath) return res.status(403).json({ error: 'PASSWORD_CHANGE_REQUIRED', details: 'Change your temporary password before accessing Books or Connect.' });
+        const recoveryPath = ['/api/super-admin/auth/me', '/api/super-admin/auth/logout', '/api/super-admin/auth/change-password'].includes(path);
+        const accountPath = recoveryPath || path === '/api/super-admin/auth/me/photo';
+        if (req.user.mustChangePassword && !recoveryPath) return res.status(403).json({ error: 'PASSWORD_CHANGE_REQUIRED', details: 'Change your temporary password before accessing Books or Connect.' });
         if (!accountPath && !/^\/api\/super-admin\/(?:books|connect|notifications)(?:\/|$)/.test(path)) return res.status(403).json({ error: 'CA_MODULE_ACCESS_ONLY', details: 'This account can access Books and Connect only.' });
       }
       return next();

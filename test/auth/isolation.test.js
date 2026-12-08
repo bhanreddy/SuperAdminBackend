@@ -1,11 +1,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const postgres = require('postgres');
 const { PGlite } = require('@electric-sql/pglite');
 const { PGLiteSocketServer } = require('@electric-sql/pglite-socket');
 const request = require('supertest');
+const sharp = require('sharp');
 const SECRET = 'phase8-isolated-auth-test-secret-only';
 const ids = { employee: '10000000-0000-4000-8000-000000000001', founder: '10000000-0000-4000-8000-000000000002', stranger: '10000000-0000-4000-8000-000000000003' };
 let db, socket, sql, app, employee, session, createSession;
@@ -15,6 +18,7 @@ test.before(async () => {
   Object.assign(process.env, { SCHOOL_DATABASE_URL: url, CRM_DATABASE_URL: url, SCHOOL_SUPABASE_URL: 'http://127.0.0.1:9', SCHOOL_SUPABASE_ANON_KEY: 'test', SCHOOL_SUPABASE_SERVICE_ROLE_KEY: 'test', SUPERADMIN_JWT_SECRET: SECRET, SCHOOL_SUPABASE_JWT_SECRET: SECRET });
   const prep = postgres(url, { ssl: false, max: 1, onnotice: () => {} });
   await require('../helpers/authSchema').createAuthSchema(prep);
+  await prep.unsafe(fs.readFileSync(path.join(__dirname, '../../src/db/migrations/38_account_profile_photos.sql'), 'utf8'));
   await prep.unsafe(`CREATE TABLE super_admins(id uuid PRIMARY KEY, is_active boolean, email text, full_name text);
     CREATE TABLE founders(id uuid PRIMARY KEY,user_id uuid,is_active boolean,email text,full_name text,role text);`);
   await prep.end(); sql = require('../../src/config/db');
@@ -45,6 +49,37 @@ test('authentication forms reject malformed values before credential processing'
   for (const newPassword of [null, [], { length: 12 }, 'short', 'a'.repeat(257)]) {
     assert.equal((await request(app).post('/api/super-admin/auth/change-password').set('Authorization', `Bearer ${session.access_token}`).send({ newPassword })).status, 400);
   }
+});
+test('account photos are normalized, stored, and available only to their owner', async () => {
+  const photoPath = '/api/super-admin/auth/me/photo';
+  const upload = (buffer) => request(app).put(photoPath)
+    .set('Authorization', `Bearer ${session.access_token}`)
+    .attach('photo', buffer, 'profile.png');
+
+  assert.equal((await request(app).get(photoPath)).status, 401);
+  assert.deepEqual((await get(photoPath)).body, { photo: null });
+
+  const png = (background) => sharp({ create: { width: 720, height: 600, channels: 3, background } }).png().toBuffer();
+  const saved = await upload(await png('#634AC0'));
+  assert.equal(saved.status, 200);
+  assert.match(saved.headers['cache-control'], /private, no-store/);
+  assert.match(saved.body.photo, /^data:image\/jpeg;base64,/);
+  const bytes = Buffer.from(saved.body.photo.split(',')[1], 'base64');
+  const { format, width, height } = await sharp(bytes).metadata();
+  assert.deepEqual({ format, width, height }, { format: 'jpeg', width: 512, height: 512 });
+  assert.deepEqual((await get(photoPath)).body, saved.body);
+
+  const [founder] = await sql`SELECT * FROM internal_users WHERE id = ${ids.founder}`;
+  const founderSession = await createSession(founder);
+  assert.deepEqual((await get(photoPath, founderSession.access_token)).body, { photo: null });
+  assert.equal((await upload(Buffer.from('not an image'))).status, 415);
+  assert.equal((await upload(Buffer.alloc(5 * 1024 * 1024 + 1))).status, 413);
+  assert.deepEqual((await get(photoPath)).body, saved.body);
+
+  const updated = await upload(await png('#4C8F71'));
+  assert.equal(updated.status, 200);
+  assert.notEqual(updated.body.photo, saved.body.photo);
+  assert.deepEqual((await get(photoPath)).body, updated.body);
 });
 test('database permission denials and account suspension take effect on the same access token', async () => {
   await sql`INSERT INTO internal_user_permission_overrides(user_id,permission,effect) VALUES (${ids.employee},'schools.read.assigned','DENY')`;

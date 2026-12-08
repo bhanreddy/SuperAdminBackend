@@ -13,8 +13,12 @@ const {
   revokeAllUserSessions,
 } = require('../../services/sessionService');
 const { allocateFounderEmployeeId } = require('../../services/founderSync');
+const { getProfilePhoto, saveProfilePhoto } = require('./profilePhoto');
 
 const router = express.Router();
+
+router.get('/me/photo', authenticateUser, getProfilePhoto);
+router.put('/me/photo', authenticateUser, saveProfilePhoto);
 
 function normalizeInput(val) {
   if (!val || typeof val !== 'string') return '';

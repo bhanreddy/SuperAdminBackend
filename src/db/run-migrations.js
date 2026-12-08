@@ -4,7 +4,7 @@ const sql = require('../config/db');
 
 async function runMigrations() {
   try {
-    const migrations = ['001_create_rbac_tables.sql', '23_operational_delegation.sql'];
+    const migrations = ['001_create_rbac_tables.sql', '23_operational_delegation.sql', '38_account_profile_photos.sql'];
     for (const file of migrations) {
       const filePath = path.join(__dirname, 'migrations', file);
       if (fs.existsSync(filePath)) {
