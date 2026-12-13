@@ -111,6 +111,7 @@ superAdmin.use('/dcgd', dcgdRouter);
 
 // Client Billing (NexSyrus SaaS invoicing — tax invoice + receipt) under /billing/*
 superAdmin.use('/billing', billingRouter);
+superAdmin.use('/nex-coins-sandbox', require('./superadmin/nexCoinsSandbox'));
 superAdmin.use('/books', require('./superadmin/books'));
 
 // Festival posters (upload + manage) under /posters/*

@@ -18,6 +18,7 @@ const { sendResponse, sendError } = require('../../utils/apiResponse');
 const { verifySuperAdminMiddleware } = require('../../middleware/verifySuperAdmin');
 const { schoolSupabaseAdmin } = require('../../config/supabase');
 const { getClusterServiceClient } = require('../../utils/clusterClient');
+const { discoverMedicalBillingClients, medicalFeePaise, syncMedicalMonthlyFee } = require('../../utils/medicalBilling');
 const {
   BillingError,
   computeFinancialYear,
@@ -127,21 +128,7 @@ async function discoverBillingClients() {
         runtime_subscription: subscriptionBySchool.get(String(school.id)) || null,
       }));
     })(),
-    (async () => {
-      const client = await getClusterServiceClient(cluster_id, 'medical');
-      const { data, error: medicalError } = await client.from('medical_profile').select(
-        'id,medical_name,owner_name,address_line_1,address_line_2,city,state,pincode,subscription_status,onboarding_status,created_at'
-      );
-      if (medicalError) throw medicalError;
-      return (data || []).map((shop) => ({
-        id: String(shop.id), kind: 'medical', cluster_id,
-        name: shop.medical_name, code: shop.owner_name || null,
-        address: [shop.address_line_1, shop.address_line_2, shop.city, shop.state, shop.pincode].filter(Boolean).join(', ') || null,
-        is_active: !['cancelled', 'expired'].includes(shop.subscription_status)
-          && shop.onboarding_status !== 'suspended',
-        created_at: shop.created_at,
-      }));
-    })(),
+    discoverMedicalBillingClients(cluster_id),
   ].map((promise, index) => timeout(promise, index % 2 === 0 ? 'School cluster' : 'Medical cluster'))));
   const clients = results.flatMap((result) => result.status === 'fulfilled' ? result.value : []);
   return { clients, cluster_unreachable: results.some((result) => result.status === 'rejected') };
@@ -169,7 +156,7 @@ router.get('/clients', async (_req, res) => {
         created_at: client.created_at,
         monthly_fee: setting?.monthly_fee ?? null,
         payment_link: centralSetting?.payment_link ?? null,
-        plan_name: setting?.plan_name ?? 'NexSyrus School ERP',
+        plan_name: setting?.plan_name ?? (client.kind === 'medical' ? 'Medical POS' : 'NexSyrus School ERP'),
         billing_cycle: setting?.billing_cycle ?? 'monthly',
         subscription_status: setting?.subscription_status ?? 'active',
         current_period_start: setting?.current_period_start ?? null,
@@ -198,11 +185,12 @@ router.put('/clients/:kind/:clusterId/:clientId', async (req, res) => {
     if (monthlyFee !== null && (!Number.isFinite(monthlyFee) || monthlyFee < 0)) {
       return sendError(res, 400, 'VALIDATION_ERROR', 'monthly_fee must be zero or a positive number');
     }
+    const feePaise = kind === 'medical' ? medicalFeePaise(monthlyFee) : null;
     const paymentLink = req.body?.payment_link ? String(req.body.payment_link).trim() : null;
     if (paymentLink && !/^https:\/\//i.test(paymentLink)) {
       return sendError(res, 400, 'VALIDATION_ERROR', 'payment_link must be a secure https URL');
     }
-    const planName = String(req.body?.plan_name || 'NexSyrus School ERP').trim().slice(0, 120);
+    const planName = String(req.body?.plan_name || (kind === 'medical' ? 'Medical POS' : 'NexSyrus School ERP')).trim().slice(0, 120);
     const billingCycle = String(req.body?.billing_cycle || 'monthly');
     const subscriptionStatus = String(req.body?.subscription_status || 'active');
     if (!['monthly', 'quarterly', 'annual', 'custom'].includes(billingCycle)) {
@@ -231,7 +219,7 @@ router.put('/clients/:kind/:clusterId/:clientId', async (req, res) => {
       return text;
     };
     const createdBy = req.superAdmin?.id || null;
-    const [row] = await sql`
+    const saveSubscription = (db) => db`
       INSERT INTO billing_clients
         (client_kind, client_cluster_id, client_external_id, monthly_fee, payment_link,
          plan_name, billing_cycle, subscription_status, current_period_start,
@@ -253,6 +241,18 @@ router.put('/clients/:kind/:clusterId/:clientId', async (req, res) => {
         updated_by = EXCLUDED.updated_by, updated_at = now()
       RETURNING *
     `;
+    // Hold the client's settings row lock while copying the fee so parallel saves reach POS in order.
+    const [row] = kind === 'medical' ? await sql.begin(async (tx) => {
+      const saved = await saveSubscription(tx);
+      try {
+        await syncMedicalMonthlyFee(req.params.clusterId, req.params.clientId, feePaise);
+      } catch (error) {
+        if (error instanceof BillingError) throw error;
+        console.error('[billing] medical monthly fee sync failed:', error.message);
+        throw new BillingError('CLUSTER_SYNC_FAILED', 'Could not save the monthly fee to Medical POS. Please retry.', 502);
+      }
+      return saved;
+    }) : await saveSubscription(sql);
     // SuperAdmin is commonly run locally, so it writes directly to the target
     // cluster. SchoolIMS never needs this API to be online at runtime.
     if (kind === 'school') {
