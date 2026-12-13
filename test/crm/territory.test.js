@@ -69,10 +69,11 @@ function syntheticSource() {
   const labels=['Arun','Naveen','Kiran'];
   const schools=labels.map((rep,index)=>{
     const name=`Field School ${index}`;
+    const mandal=['Maddur','Kosgi','Damaragidda'][index];
     const mobile=index===0?'+919876543210':null;
-    const normalized={ ...normalizeSchool({name,country:'IN',state:'Telangana',district:'Narayanpet',mandal:'Maddur',
+    const normalized={ ...normalizeSchool({name,country:'IN',state:'Telangana',district:'Narayanpet',mandal,
       udise:`3625000000${index}`,phone:mobile }),contacts:[] };
-    return {source_id:`NS-3625000000${index}`,rep,name,district:'Narayanpet',mandal:'Maddur',locality:'Maddur',
+    return {source_id:`NS-3625000000${index}`,rep,name,district:'Narayanpet',mandal,locality:'Maddur',
       cluster:'Maddur–Kosgi',priority:index===0?'A':'B',score:90-index,mobile,data:{},normalized};
   });
   return {schools,coverage:[],schedule:schools.map((row)=>({source_label:row.rep,week:1,weekday:0,hub:'Maddur',
@@ -149,6 +150,18 @@ test('territory import, private HTTP access, visit replay, route release and ass
   const arun=own.body.rows.find((row)=>row.priority==='A');
   const naveen=(await request('Naveen','/territory/schools')).body.rows[0];
   assert.ok(arun && naveen);
+  const mandals=await request('Arun','/territory/schools/mandals');
+  assert.equal(mandals.status,200);
+  assert.deepEqual(new Set(mandals.body.map((mandal)=>mandal.toLowerCase())),
+    new Set(source.schools.filter((school)=>school.rep==='Arun').map((school)=>school.mandal.trim().toLowerCase()).filter(Boolean)));
+  const directoryPage=await request('operator','/territory/schools?limit=1');
+  const arunMandal=await request('Arun',`/territory/schools?limit=1&mandal=${encodeURIComponent(arun.mandal.toLowerCase())}`);
+  assert.equal(arunMandal.status,200);
+  assert.equal(arunMandal.body.rows[0].mandal.trim().toLowerCase(),arun.mandal.trim().toLowerCase());
+  const cursor=directoryPage.body.next;
+  assert.equal(cursor,directoryPage.body.rows[0].source_id);
+  const nextPage=await request('operator',`/territory/schools?limit=1&after=${encodeURIComponent(cursor)}`);
+  assert.ok(nextPage.body.rows[0].source_id>cursor);
   assert.equal((await request('Arun',`/territory/schools/${naveen.account_id}`)).status,404);
   assert.equal((await request('Arun','/territory/management/export')).status,403);
   assert.equal((await request('Arun','/crm/accounts')).status,403);

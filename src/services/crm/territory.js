@@ -133,12 +133,22 @@ async function listSchools(sql, scope, query) {
       AND (${after}::text IS NULL OR t.source_id > ${after})
       AND (${q}::text IS NULL OR t.school_name ILIKE ${`%${q || ''}%`} OR t.source_id ILIKE ${`%${q || ''}%`})
       AND (${district}::text IS NULL OR lower(t.district)=lower(${district}))
-      AND (${mandal}::text IS NULL OR lower(t.mandal)=lower(${mandal}))
+      AND (${mandal}::text IS NULL OR lower(btrim(t.mandal))=lower(${mandal}))
       AND (${cluster}::text IS NULL OR lower(t.cluster)=lower(${cluster}))
       AND (${priority}::text IS NULL OR t.priority=${priority})
       AND (${outcome}::text IS NULL OR COALESCE(last_visit.visit_outcome,'NO_VISIT')=${outcome})
     ORDER BY t.source_id LIMIT ${limit + 1}`;
   return { rows: rows.slice(0, limit), next: rows.length > limit ? rows[limit - 1].source_id : null };
+}
+
+async function listSchoolMandals(sql, scope) {
+  const rows = await sql`
+    SELECT min(btrim(t.mandal)) AS mandal
+    FROM crm_territory_schools t JOIN crm_accounts a ON a.id=t.account_id
+    WHERE a.archived_at IS NULL AND (${scope.manager} OR a.owner_founder_id=${scope.ownerId})
+      AND btrim(t.mandal) <> ''
+    GROUP BY lower(btrim(t.mandal)) ORDER BY lower(btrim(t.mandal))`;
+  return rows.map(({ mandal }) => mandal);
 }
 
 async function getSchool(sql, scope, accountId) {
@@ -602,5 +612,5 @@ async function transfer(sql, schoolSql, scope, accountId, body) {
 
 module.exports = {
   required, uuid, note, decimal, optionalDecimal, dateOnly, instant, clientKey, coords, httpsUrl,
-  territoryRep, territoryScope, managerOnly, schoolFor, listSchools, getSchool, today, schoolEvent, setPin, logVisit, addContact, completeFollowup, bookDemo, transfer,
+  territoryRep, territoryScope, managerOnly, schoolFor, listSchools, listSchoolMandals, getSchool, today, schoolEvent, setPin, logVisit, addContact, completeFollowup, bookDemo, transfer,
 };
