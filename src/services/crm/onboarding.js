@@ -75,11 +75,11 @@ async function executeOperation(crmSql, operationId, body, provisioner) {
   let [operation] = await crmSql`SELECT * FROM crm_onboarding_operations WHERE id = ${operationId}`;
   if (!operation) throw new CrmError(404, 'Onboarding operation not found', 'NOT_FOUND');
   if (operation.status === 'SUCCEEDED') return operation;
-  operation = await persistOperation(crmSql, operation, {
-    status: 'RUNNING',
-    attempt_count: Number(operation.attempt_count || 0) + 1,
-    failure_reason: null,
-  });
+  [operation] = await crmSql`UPDATE crm_onboarding_operations SET status='RUNNING',
+    attempt_count=attempt_count+1, failure_reason=NULL, updated_at=now()
+    WHERE id=${operationId} AND (status IN ('PENDING','FAILED')
+      OR (status='RUNNING' AND updated_at<now()-interval '10 minutes')) RETURNING *`;
+  if (!operation) throw new CrmError(409, 'Handoff already in progress. Refresh for the latest status.', 'OPERATION_BUSY');
   const steps = Array.isArray(operation.steps) ? [...operation.steps] : [];
   const record = async (name, extra) => {
     steps.push({ name, at: new Date().toISOString(), ok: true, ...extra });
@@ -195,6 +195,12 @@ async function executeOperation(crmSql, operationId, body, provisioner) {
   }
 }
 
+async function assertReviewOwner(db, scope, lead) {
+  const [review] = await db`SELECT id FROM crm_sales_reviews WHERE enquiry_id=${lead.id}
+    AND status IN ('PROVISIONING','FAILED','ONBOARDED')`;
+  if (review && review.id !== scope.reviewId) throw new CrmError(409, 'Resume this handoff in Sales approvals', 'REVIEW_REQUIRED');
+}
+
 async function startOnboarding(crmSql, scope, body, provisioner) {
   assertCrmWrite(scope);
   if (!provisioner) throw new CrmError(500, 'Onboarding provisioner is not configured', 'PROVISIONER_MISSING');
@@ -209,12 +215,16 @@ async function startOnboarding(crmSql, scope, body, provisioner) {
     const [lead] = await tx`SELECT * FROM enquiries WHERE id = ${body.enquiry_id} FOR UPDATE`;
     assertLeadAccess(scope, lead);
     if (lead.outcome !== 'WON') throw new CrmError(409, 'Onboarding requires a won school sale', 'WON_REQUIRED');
+    await assertReviewOwner(tx, scope, lead);
     const [existing] = await tx`SELECT * FROM crm_onboarding_operations WHERE idempotency_key = ${key} FOR UPDATE`;
     if (existing) {
       if (existing.request_hash !== hash) throw new CrmError(409, 'Idempotency key was already used with a different payload', 'IDEMPOTENCY_CONFLICT');
       return existing.id;
     }
+    const [prior] = await tx`SELECT id FROM crm_onboarding_operations WHERE enquiry_id=${lead.id}`;
+    if (prior) throw new CrmError(409, 'Resume the existing school handoff', 'OPERATION_EXISTS');
     const account = await ensureOnboardingAccount(tx, lead, scope.actor.id);
+    if (account.external_client_id) throw new CrmError(409, 'This school is already linked', 'DUPLICATE_TENANT_LINK');
     const [created] = await tx`
       INSERT INTO crm_onboarding_operations (
         idempotency_key, request_hash, enquiry_id, account_id, requested_cluster_id, vertical,
@@ -236,10 +246,7 @@ async function retryOnboarding(crmSql, scope, operationId, body, provisioner) {
   if (!operation) throw new CrmError(404, 'Onboarding operation not found', 'NOT_FOUND');
   const [lead] = await crmSql`SELECT * FROM enquiries WHERE id = ${operation.enquiry_id}`;
   assertLeadAccess(scope, lead);
-  const replayBody = { ...operation.payload, ...body, enquiry_id: operation.enquiry_id, idempotency_key: operation.idempotency_key };
-  if (stableHash({ ...replayBody, admin: body.admin || operation.payload.admin }) && operation.request_hash) {
-    // Resume the stored operation. Callers must resend the same commercial payload.
-  }
+  await assertReviewOwner(crmSql, scope, lead);
   return executeOperation(crmSql, operation.id, {
     ...operation.payload,
     admin: body.admin || undefined,

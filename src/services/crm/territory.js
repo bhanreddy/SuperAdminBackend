@@ -164,7 +164,7 @@ async function getSchool(sql, scope, accountId) {
     const events = await tx`
       SELECT id,kind,details,created_at FROM crm_territory_events WHERE account_id=${accountId} ORDER BY id DESC LIMIT 25`;
     const followups = await tx`
-      SELECT id,action,due_at,contact_name,status FROM sales_followups
+      SELECT id,action,due_at,contact_name,status,lead_id,crm_task_id FROM sales_followups
       WHERE account_id=${accountId} AND status IN ('OPEN','BREACHED') ORDER BY due_at LIMIT 20`;
     const demos = await tx`
       SELECT id,starts_at,ends_at,status,agenda FROM crm_demos WHERE account_id=${accountId} AND status='SCHEDULED'
@@ -422,7 +422,8 @@ async function logVisit(sql, scope, accountId, body) {
     if (day.status === 'PLANNED' && (day.territory_activity === 'FIELD' || planned)) {
       throw new CrmError(409, 'Start the approved field day before recording route visits.', 'FIELD_DAY_NOT_STARTED');
     }
-    const [lead] = await tx`SELECT id FROM enquiries WHERE account_id=${accountId} AND assigned_to=${school.owner_founder_id} AND outcome='OPEN' ORDER BY created_at LIMIT 1`;
+    const leads = await tx`SELECT id FROM enquiries e WHERE account_id=${accountId} AND assigned_to=${school.owner_founder_id} AND outcome='OPEN' AND crm_school_sales_class(e)='SCHOOL' LIMIT 2`;
+    const lead = leads.length === 1 ? leads[0] : null;
     const principal = school.data?.Principal === 'Not publicly available' ? null : school.data?.Principal;
     const form = body.visit_form == null ? null : await prepareSchoolVisit(tx, body.visit_form, accountId,
       { visitDate: date, today: kolkataDate(), latest: kolkataDate(90), principal });
@@ -461,11 +462,11 @@ async function logVisit(sql, scope, accountId, body) {
       ON CONFLICT(account_id) DO UPDATE SET visit_count=school_sales_profiles.visit_count+1,
       last_visit_at=GREATEST(school_sales_profiles.last_visit_at,EXCLUDED.last_visit_at),updated_at=now()`;
     const loggedOutcome = CRMOutcome || 'VISITED';
-    await tx`INSERT INTO crm_activities(activity_type,account_id,enquiry_id,actor_id,summary,details,occurred_at)
-      VALUES ('VISIT',${accountId},${lead?.id || null},${scope.actor.id},'School visit logged',
-        ${tx.json({ visit_id: visit.id, outcome: loggedOutcome })},${performedAt})`;
+    const leadId = await require('./visitPipeline').linkVisit(tx, scope.actor, {
+      ...visit, lead_id:lead?.id, school_account_id:accountId, visit_form:form?.form, notes:visitNotes,
+    }, performedAt, school.owner_founder_id, form?.form.next_visit_date ? form.form.next_visit_date+'T08:00:00+05:30' : null);
     if (form) await scheduleSchoolRevisit(tx, { ...visit, executive_id: executiveId, school_account_id: accountId,
-      lead_id: lead?.id || null, contact_name: met, priority }, form.form.next_visit_date, scope.actor, true);
+      lead_id: leadId, contact_name: met, priority }, form.form.next_visit_date, scope.actor, true);
     await writeEvent(tx, scope, accountId, 'VISIT_LOGGED', {
       visit_id: visit.id, outcome: loggedOutcome, follow_at: followup?.due_at || null,
       ...(form ? { next_visit_date: form.form.next_visit_date } : {}),
@@ -513,6 +514,9 @@ async function completeFollowup(sql, scope, accountId, id) {
         AND executive_id=${school.executive_id} AND status='DONE'`;
       if (done) return done;
       throw new CrmError(404, 'Open follow-up not found', 'NOT_FOUND');
+    }
+    if (row.crm_task_id && (await tx`SELECT id FROM enquiries WHERE next_action_task_id=${row.crm_task_id} AND outcome='OPEN'`).length) {
+      throw new CrmError(409,'Open the deal and schedule the next action before completing this task','NEXT_ACTION_REQUIRED');
     }
     if (row.crm_task_id) await tx`UPDATE crm_tasks SET status='COMPLETED',completed_at=now(),updated_at=now()
       WHERE id=${row.crm_task_id} AND owner_founder_id=${school.owner_founder_id} AND status IN ('OPEN','IN_PROGRESS')`;
@@ -577,7 +581,7 @@ async function transfer(sql, schoolSql, scope, accountId, body) {
       WHERE v.school_account_id=${accountId} AND v.status='PLANNED' AND d.date>=${kolkataDate()}::date
       ORDER BY d.date,v.id FOR UPDATE OF v`;
     await tx`UPDATE crm_accounts SET owner_founder_id=${destination.owner_id},updated_at=now() WHERE id=${accountId}`;
-    await tx`UPDATE enquiries SET assigned_to=${destination.owner_id},updated_at=now() WHERE account_id=${accountId} AND outcome='OPEN'`;
+    await tx`UPDATE enquiries SET assigned_to=${destination.owner_id},updated_at=now(),row_version=row_version+1 WHERE account_id=${accountId} AND outcome='OPEN'`;
     await tx`UPDATE crm_demos SET host_founder_id=${destination.owner_id},updated_at=now()
       WHERE account_id=${accountId} AND status='SCHEDULED' AND starts_at>now() AND host_founder_id=${school.owner_founder_id}`;
     await tx`UPDATE sales_followups SET executive_id=${target},updated_at=now() WHERE account_id=${accountId} AND status IN ('OPEN','BREACHED')`;

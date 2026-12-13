@@ -3,20 +3,6 @@ const { computeTravelDistance, proximityMeters, verifyProximity, selectOrigin } 
 const { assertLeadAccess } = require('./accessPolicy');
 const { prepareSchoolVisit, scheduleSchoolRevisit } = require('./schoolVisitForm');
 
-const OUTCOME_STAGE = {
-  INTERESTED: 'CONTACTED',
-  DEMO_COMPLETED: 'DEMO',
-  FOLLOW_UP_REQUIRED: 'CONTACTED',
-  PROPOSAL_REQUESTED: 'PROPOSAL',
-  PILOT_REQUESTED: 'PILOT',
-  NEGOTIATION: 'NEGOTIATION',
-  NOT_INTERESTED: null,
-  DM_UNAVAILABLE: 'CONTACTED',
-  REVISIT_REQUIRED: 'VISITED_FOLLOWUP',
-  CLOSED_WON: 'WON',
-  CLOSED_LOST: 'LOST',
-};
-
 function indiaVisitDate(value) {
   return new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -174,11 +160,11 @@ async function checkIn(sql, scope, body = {}) {
     throw new CrmError(400, 'Select why the location could not be verified', 'REMOTE_REASON_REQUIRED');
   }
   // Ownership: executive can only check in to own leads (platform bypasses)
-  let lead = null;
-  if (body.lead_id && scope.kind !== 'platform') {
-    const [l] = await sql`SELECT * FROM enquiries WHERE id = ${body.lead_id}`;
+  if (body.lead_id) {
+    const [l] = await sql`SELECT e.* FROM enquiries e WHERE id = ${body.lead_id} AND crm_school_sales_class(e)='SCHOOL' AND outcome='OPEN'`;
     assertLeadAccess(scope, l);
-    lead = l;
+    if (body.school_account_id && l.account_id !== body.school_account_id) throw new CrmError(409,'School does not match the selected deal','RELATION_MISMATCH');
+    body = {...body,school_account_id:l.account_id};
   }
   const day = await startDay(sql, scope, { lat: body.checkin_lat, lng: body.checkin_lng });
   const origin = await resolveOrigin(sql, executiveId, day.id);
@@ -278,7 +264,7 @@ async function updateVisit(sql, scope, visitId, body = {}) {
 }
 
 async function completeVisit(sql, scope, visitId, body = {}) {
-  const { visit, changed } = await sql.begin(async (tx) => {
+  const { visit } = await sql.begin(async (tx) => {
     if (body.expected_actor_id && body.expected_actor_id !== scope.actor?.id) {
       throw new CrmError(403, 'This visit draft belongs to another signed-in account', 'DRAFT_OWNER_MISMATCH');
     }
@@ -335,21 +321,13 @@ async function completeVisit(sql, scope, visitId, body = {}) {
         VALUES (${visit.school_account_id},1,now())
         ON CONFLICT (account_id) DO UPDATE SET visit_count=school_sales_profiles.visit_count+1,last_visit_at=now()`;
     }
+    const leadId = await require('./visitPipeline').linkVisit(tx, scope.actor, updated, updated.checkout_at,
+      scope.kind === 'platform' ? null : scope.founderId,
+      form?.form.next_visit_date ? form.form.next_visit_date + 'T08:00:00+05:30' : null);
+    updated.lead_id = leadId;
     if (form) await scheduleSchoolRevisit(tx, updated, form.form.next_visit_date, scope.actor || {});
-    return { visit: updated, changed: true };
+    return { visit: updated };
   });
-
-  if (changed && visit.lead_id) {
-    try {
-      const salesCrm = require('./salesCrm');
-      const outcome = visit.visit_outcome;
-      const stage = OUTCOME_STAGE[outcome];
-      if (stage === 'WON') await salesCrm.closeLead(sql, scope, visit.lead_id, { outcome: 'WON', notes: 'Field visit won' });
-      else if (stage === 'LOST') await salesCrm.closeLead(sql, scope, visit.lead_id, { outcome: 'LOST', reason_code: 'OTHER', notes: visit.lost_reason });
-      else if (stage && stage !== 'VISITED_FOLLOWUP') await salesCrm.moveStage(sql, scope, visit.lead_id, { to_code: stage });
-      await salesCrm.logActivity(sql, scope, visit.lead_id, { activity_type: 'VISIT', notes: `Field visit ${outcome || 'completed'}`, contact_outcome: 'CONNECTED' });
-    } catch { /* Pipeline sync must not destroy the saved visit. */ }
-  }
   return visit;
 }
 
@@ -374,7 +352,7 @@ async function todaySummary(sql, scope) {
     ORDER BY v.sequence_number`;
   const followups = executiveId ? await sql`
     SELECT COUNT(*)::int AS c FROM sales_followups
-    WHERE executive_id = ${executiveId} AND status = 'OPEN' AND due_at < now()` : [{ c: 0 }];
+    WHERE executive_id = ${executiveId} AND status IN ('OPEN','BREACHED') AND due_at < now()` : [{ c: 0 }];
   return {
     day,
     visits,
@@ -393,13 +371,15 @@ function digits(phone) {
   return String(phone || '').replace(/\D/g, '');
 }
 
-async function findDuplicateSchools(sql, { name, phone, lat, lng, udise }) {
+async function findDuplicateSchools(sql, { name, phone, lat, lng, udise }, owner=null) {
   const trimmed = String(name || '').trim();
   if (trimmed.length < 2 && !phone && !udise) return [];
   const needle = `%${trimmed.slice(0, 24)}%`;
   const phoneDigits = digits(phone);
   const rows = await sql`
     SELECT a.id, a.name, a.phone,
+      (${owner}::uuid IS NULL OR ((a.owner_founder_id IS NULL OR a.owner_founder_id=${owner})
+        AND NOT EXISTS(SELECT 1 FROM crm_territory_schools WHERE account_id=a.id))) AS accessible,
       p.lat, p.lng, sp.udise_code,
       sp.district_raw, sp.city_raw
     FROM crm_accounts a
@@ -420,7 +400,7 @@ async function findDuplicateSchools(sql, { name, phone, lat, lng, udise }) {
     const udiseHit = udise && row.udise_code === udise;
     const near = lat != null && row.lat != null && (proximityMeters(lat, lng, row.lat, row.lng) || 99999) < 200;
     return nameHit || phoneHit || udiseHit || near;
-  }).map((row) => ({
+  }).map((row) => !row.accessible ? {id:null,name:'School assigned to another rep',reasons:['owner_review']} : ({
     id: row.id,
     name: row.name,
     phone: row.phone,
@@ -440,13 +420,15 @@ async function createUnplannedSchool(sql, scope, body = {}) {
   if (name.length < 2) throw new CrmError(400, 'School name is required', 'VALIDATION');
   const phone = body.phone ? digits(body.phone) : '';
   if (phone && phone.length < 10) throw new CrmError(400, 'Enter a valid phone number', 'VALIDATION');
-  const matches = await findDuplicateSchools(sql, body);
+  const matches = await findDuplicateSchools(sql, body,scope.salesOwner);
+  if(matches.some(row=>!row.id)) throw new CrmError(409,'A possible match belongs to another rep. Ask a founder to review it.','POSSIBLE_DUPLICATE');
   if (matches.length && !String(body.create_anyway_reason || '').trim()) {
     throw new CrmError(409, 'Possible existing school found', 'POSSIBLE_DUPLICATE', { matches });
   }
+  const [rep] = await sql`SELECT owner_id FROM crm_sales_reps WHERE user_id=${scope.actor.id} AND active`;
   const [account] = await sql`
     INSERT INTO crm_accounts (name, account_type, vertical, lifecycle_stage, owner_founder_id, phone, created_by, metadata)
-    VALUES (${name}, 'PROSPECT', 'SCHOOL', 'LEAD', ${null}, ${phone || null}, ${scope.actor.id},
+    VALUES (${name}, 'PROSPECT', 'SCHOOL', 'LEAD', ${rep?.owner_id || null}, ${phone || null}, ${scope.actor.id},
       ${JSON.stringify({ unplanned: true, field_executive_id: scope.founderId, create_anyway_reason: body.create_anyway_reason || null })}::jsonb)
     RETURNING id, name, phone`;
   await sql`
@@ -521,18 +503,23 @@ async function addDecisionMaker(sql, scope, accountId, body = {}) {
 }
 
 async function recordDemo(sql, scope, visitId, body = {}) {
-  const [visit] = await sql`SELECT * FROM sales_visits WHERE id = ${visitId}`;
-  if (!visit) throw new CrmError(404, 'Visit not found', 'NOT_FOUND');
-  if (scope.kind !== 'platform' && visit.executive_id !== scope.founderId) throw new CrmError(404, 'Visit not found', 'NOT_FOUND');
-  if (body.given === false) return { given: false };
-  const [demo] = await sql`
-    INSERT INTO sales_demo_sessions (visit_id, lead_id, demo_type, duration_minutes, attendees_count, features_shown, questions, objections, requested_features)
-    VALUES (${visitId}, ${visit.lead_id}, ${body.demo_type || 'QUICK_DEMO'}, ${body.duration_minutes || null},
-      ${body.attendees_count || null}, ${body.features_shown || []}, ${body.questions || null}, ${body.objections || null}, ${body.requested_features || null})
-    RETURNING *`;
-  await sql`UPDATE sales_field_days SET demo_count = demo_count + 1, updated_at = now() WHERE id = ${visit.field_day_id}`;
-  await sql`INSERT INTO sales_visit_events (visit_id, event_type, label, actor_id) VALUES (${visitId}, 'DEMO_COMPLETED', 'Demo completed', ${visit.executive_id})`;
-  return demo;
+  return sql.begin(async (tx) => {
+    const [visit] = await tx`SELECT * FROM sales_visits WHERE id = ${visitId} FOR UPDATE`;
+    if (!visit) throw new CrmError(404, 'Visit not found', 'NOT_FOUND');
+    if (scope.kind !== 'platform' && visit.executive_id !== scope.founderId) throw new CrmError(404, 'Visit not found', 'NOT_FOUND');
+    if (visit.status === 'COMPLETED') throw new CrmError(409, 'Completed visits cannot be edited', 'IMMUTABLE');
+    if (body.given === false) return { given: false };
+    const [prior] = await tx`SELECT * FROM sales_demo_sessions WHERE visit_id=${visitId} LIMIT 1`;
+    if (prior) return prior;
+    const [demo] = await tx`
+      INSERT INTO sales_demo_sessions (visit_id, lead_id, demo_type, duration_minutes, attendees_count, features_shown, questions, objections, requested_features)
+      VALUES (${visitId}, ${visit.lead_id}, ${body.demo_type || 'QUICK_DEMO'}, ${body.duration_minutes || null},
+        ${body.attendees_count || null}, ${body.features_shown || []}, ${body.questions || null}, ${body.objections || null}, ${body.requested_features || null})
+      RETURNING *`;
+    await tx`UPDATE sales_field_days SET demo_count = demo_count + 1, updated_at = now() WHERE id = ${visit.field_day_id}`;
+    await tx`INSERT INTO sales_visit_events (visit_id, event_type, label, actor_id) VALUES (${visitId}, 'DEMO_COMPLETED', 'Demo completed', ${visit.executive_id})`;
+    return demo;
+  });
 }
 
 async function skipVisit(sql, scope, visitId, body = {}) {
@@ -556,7 +543,7 @@ async function listFollowups(sql, scope) {
     FROM sales_followups f
     LEFT JOIN crm_accounts a ON a.id = f.account_id
     WHERE (${executiveId}::uuid IS NULL OR f.executive_id = ${executiveId})
-      AND f.status = 'OPEN'
+      AND f.status IN ('OPEN','BREACHED')
     ORDER BY f.due_at
     LIMIT 100`;
 }
@@ -607,7 +594,7 @@ async function ensurePlanDay(sql, scope, date) {
   return day;
 }
 
-async function searchSchoolsForPlan(sql, query, territoryOwner = null) {
+async function searchSchoolsForPlan(sql, query, territoryOwner = null, salesOwner = null) {
   const q = String(query || '').trim();
   if (q.length < 2) return [];
   const term = `%${q}%`;
@@ -627,6 +614,8 @@ async function searchSchoolsForPlan(sql, query, territoryOwner = null) {
       LIMIT 1
     ) c ON true
     WHERE a.vertical = 'SCHOOL' AND a.archived_at IS NULL
+      AND (${salesOwner}::uuid IS NULL OR ((a.owner_founder_id IS NULL OR a.owner_founder_id=${salesOwner})
+        AND NOT EXISTS(SELECT 1 FROM crm_territory_schools x WHERE x.account_id=a.id)))
       AND (${territoryOwner}::uuid IS NULL OR (a.owner_founder_id=${territoryOwner} AND EXISTS (SELECT 1 FROM crm_territory_schools t WHERE t.account_id=a.id)))
       AND (
         a.name ILIKE ${term}
@@ -737,7 +726,7 @@ async function getVisit(sql, scope, visitId) {
 
 module.exports = {
   getHomeBase, setHomeBase, startDay, endDay, reopenDay, checkIn, updateVisit, completeVisit,
-  getVisit, todaySummary, scoreQualification, OUTCOME_STAGE, findDuplicateSchools,
+  getVisit, todaySummary, scoreQualification, findDuplicateSchools,
   createUnplannedSchool, upsertSalesProfile, addDecisionMaker, recordDemo,
   skipVisit, listFollowups, teamBoard, publicHomeBase,
   searchSchoolsForPlan, getPlan, addPlanStop, removePlanStop, kolkataDate,

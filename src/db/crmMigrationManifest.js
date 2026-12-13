@@ -77,6 +77,30 @@ const CRM_MIGRATIONS = [
     database: 'CRM_DATABASE_URL',
     dependsOn: ['36_schoolims_territory'],
   },
+  {
+    id: '40_whatsapp',
+    file: '40_whatsapp.sql',
+    database: 'CRM_DATABASE_URL',
+    dependsOn: ['16_school_prospect_import'],
+  },
+  {
+    id: '39_sales_workspace',
+    file: '39_sales_workspace.sql',
+    database: 'CRM_DATABASE_URL',
+    dependsOn: ['37_school_visit_form'],
+  },
+  {
+    id: '41_revenue_os',
+    file: '41_revenue_os.sql',
+    database: 'CRM_DATABASE_URL',
+    dependsOn: ['39_sales_workspace'],
+  },
+  {
+    id: '42_revenue_superadmin',
+    file: '42_revenue_superadmin.sql',
+    database: 'CRM_DATABASE_URL',
+    dependsOn: ['41_revenue_os'],
+  },
 ];
 
 function orderedCrmMigrations() {

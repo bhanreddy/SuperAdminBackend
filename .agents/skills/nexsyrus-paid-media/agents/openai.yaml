@@ -1,0 +1,4 @@
+interface:
+  display_name: "NexSyrus Paid Media"
+  short_description: "Review ad pacing, evidence and attribution"
+  default_prompt: "Use $nexsyrus-paid-media to review ad pacing, evidence and attribution."

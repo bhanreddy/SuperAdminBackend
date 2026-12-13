@@ -76,7 +76,14 @@ function mountSalesRoutes(router) {
     return sendResponse(res, 200, await sales.listLeads(crmSql, scope, req.query));
   }));
   router.get('/leads/:id', guard(async (req, res, scope) => {
-    return sendResponse(res, 200, await sales.getLead(crmSql, scope, req.params.id));
+    const bundle = await sales.getLead(crmSql, scope, req.params.id);
+    if (config.crmFeatures.salesWorkspace) {
+      const [row] = await crmSql`SELECT crm_school_sales_class(e)='SCHOOL' AS school_sales,
+        EXISTS (SELECT 1 FROM crm_sales_reviews WHERE enquiry_id=e.id) AS has_review
+        FROM enquiries e WHERE e.id=${req.params.id}`;
+      Object.assign(bundle, row);
+    }
+    return sendResponse(res, 200, bundle);
   }));
   router.post('/leads/:id/stage', guard(async (req, res, scope) => {
     return sendResponse(res, 200, await sales.moveStage(crmSql, scope, req.params.id, req.body || {}));
@@ -241,4 +248,4 @@ function publicOperation(operation) {
   };
 }
 
-module.exports = { mountSalesRoutes };
+module.exports = { mountSalesRoutes, provisionerFor };

@@ -65,6 +65,9 @@ async function writesTerritoryActivity(req, territory) {
 
 const guard = (handler) => async (req, res) => {
   try {
+    if(req.user.isFounder && !req.superAdmin?.isSuperAdmin && req.superAdmin?.founderRole==='APPROVER') {
+      throw new CrmError(403,'An active sales assignment is required','SCOPE_DENIED');
+    }
     let scope;
     const scopedRole = req.user.role === 'TERRITORY_SUPER_ADMIN';
     const territory = scopedRole || req.user.isFounder
@@ -83,6 +86,22 @@ const guard = (handler) => async (req, res) => {
       }
     } else {
       scope = fieldScope(req.user);
+    }
+    if (!scope.territory && scope.kind==='owner') {
+      scope.salesOwner=scope.founderId;
+      if(req.path==='/schools' && req.method==='POST') {
+        const [binding]=await require('../../services/crm/salesAccess').bindReps(crmSql,[{
+          id:req.user.id,role:req.user.role,email:req.user.email,full_name:req.user.fullName,auth_user_id:req.user.authUserId,
+        }]);
+        if(!binding) throw new CrmError(403,'No sales owner mapping','SCOPE_REQUIRED');
+      }
+      const accountId=req.body?.school_account_id || /^\/schools\/([a-f0-9-]{36})\//i.exec(req.path)?.[1];
+      if(accountId){
+        const [school]=await crmSql`SELECT id FROM crm_accounts WHERE id=${uuid(accountId)} AND vertical='SCHOOL'
+          AND archived_at IS NULL AND (owner_founder_id IS NULL OR owner_founder_id=${scope.salesOwner})
+          AND NOT EXISTS(SELECT 1 FROM crm_territory_schools ts WHERE ts.account_id=crm_accounts.id)`;
+        if(!school) throw new CrmError(404,'School not found','NOT_FOUND');
+      }
     }
     await handler(req, res, scope);
   } catch (err) {
@@ -130,7 +149,7 @@ router.post('/visits/:id/complete', guard(async (req, res, scope) => {
 }));
 
 router.get('/schools/search', guard(async (req, res, scope) => {
-  return sendResponse(res, 200, await field.searchSchoolsForPlan(crmSql, req.query.q, scope.territory?.ownerId));
+  return sendResponse(res, 200, await field.searchSchoolsForPlan(crmSql, req.query.q, scope.territory?.ownerId, scope.salesOwner));
 }));
 
 router.get('/plan', guard(async (req, res, scope) => {
@@ -163,8 +182,10 @@ router.get('/today', guard(async (req, res, scope) => {
   return sendResponse(res, 200, await field.todaySummary(crmSql, scope));
 }));
 
-router.post('/schools/duplicates', guard(async (req, res) => {
-  return sendResponse(res, 200, await field.findDuplicateSchools(crmSql, req.body || {}));
+router.post('/schools/duplicates', guard(async (req, res, scope) => {
+  const results = await field.findDuplicateSchools(crmSql, req.body || {},scope.salesOwner);
+  if(results.some(row=>!row.id)) throw new CrmError(409,'Ask a founder to review a possible match assigned to another rep.','POSSIBLE_DUPLICATE');
+  return sendResponse(res, 200, results);
 }));
 
 router.post('/schools', guard(async (req, res, scope) => {

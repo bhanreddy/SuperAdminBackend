@@ -1,0 +1,4 @@
+interface:
+  display_name: "NexSyrus School Research"
+  short_description: "Verify school groups, buyers and market hypotheses"
+  default_prompt: "Use $nexsyrus-school-research to verify school groups, buyers and market hypotheses."

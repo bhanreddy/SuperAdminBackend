@@ -51,6 +51,8 @@ router.use('/health', healthRouter);
 // ── SuperAdmin routes ───────────────────────────────────────────────────────
 // Exact same path prefix the Expo app expects: /api/super-admin/*
 const superAdmin = express.Router();
+router.use('/internal', require('./superadmin/whatsappCron'));
+superAdmin.use('/whatsapp', require('./superadmin/whatsapp'));
 
 // Auth (no middleware — login/refresh don't require a token)
 superAdmin.use('/auth', founderAuthRouter);
@@ -94,6 +96,7 @@ superAdmin.use('/founder', founderCrmRouter);
 
 // Top-level CRM command center
 superAdmin.use('/crm', crmRouter);
+superAdmin.use('/revenue-os', require('./superadmin/revenueWorkspace'));
 
 // Nexsyrus Support inbox (primary shared SchoolIMS DB only)
 superAdmin.use('/messenger', messengerRouter);
@@ -148,6 +151,7 @@ superAdmin.use('/rbac', rbacRouter);
 
 // Field visits are used by sales executives, not only founders.
 superAdmin.use('/field', fieldVisitRouter);
+superAdmin.use('/sales', require('./superadmin/salesWorkspace'));
 superAdmin.use('/territory', require('./superadmin/crmTerritoryRoutes'));
 
 // Daily role-based workspaces (Executive, Manager, Founder)

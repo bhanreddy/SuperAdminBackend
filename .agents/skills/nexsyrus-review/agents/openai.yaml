@@ -1,0 +1,4 @@
+interface:
+  display_name: "NexSyrus Revenue Review"
+  short_description: "Independently verify proposals and campaign claims"
+  default_prompt: "Use $nexsyrus-review to independently verify proposals and campaign claims."

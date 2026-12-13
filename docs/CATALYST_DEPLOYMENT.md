@@ -12,13 +12,13 @@ Use Zoho's `zcatalyst-cli`, rather than the unrelated `catalyst-cli` package alr
 
 ```sh
 npm exec --package=zcatalyst-cli@1.28.0 -- catalyst login --dc in
-npm run catalyst:prepare
+CATALYST_TERRITORY_ROUTER_DIR="/absolute/path/to/routing" npm run catalyst:prepare
 npm exec --package=zcatalyst-cli@1.28.0 -- catalyst deploy --only appsail --project 78544000000020001 --dc in
 ```
 
 The prepare command copies `src`, school package `templates`, package files, and production dependencies to `.catalyst-build`. Dependencies target Linux x64 with glibc so sharp's native image processing packages match AppSail even when preparing on macOS. It reads local `.env` and writes the environment values to ignored `app-config.json`, with file permissions restricted to the owner. Those values are sent to AppSail configuration, outside the application ZIP. Never commit this file. To use a separate environment file, set `CATALYST_ENV_FILE`.
 
-AppSail supplies `X_ZOHO_CATALYST_LISTEN_PORT`. The server binds to `0.0.0.0` and gives that variable precedence over the local `PORT`.
+AppSail supplies `X_ZOHO_CATALYST_LISTEN_PORT`. The server binds to `0.0.0.0` and uses port 9000 when AppSail does not supply a port. See the [WhatsApp release instructions](WHATSAPP.md) for test mode, the territory routing bundle and cron configuration.
 
 After the first deployment, set `PUBLIC_BASE_URL` and `CLUSTER_BACKEND_URL` in the backend environment file to the returned HTTPS service origin. `CLUSTER_ID` identifies the deployment's cluster (default `cluster_a`). The public cluster response overrides the school and medical backend URLs only for that cluster, avoiding redirects to legacy services while keeping shared database registry rows unchanged. Other clusters retain their registered URLs. Set frontend `EXPO_PUBLIC_SUPERADMIN_API_URL` and `EXPO_PUBLIC_SUPERADMIN_API_URL_WEB` to that origin, without an API path suffix. Rebuild the frontend to apply Expo environment values.
 

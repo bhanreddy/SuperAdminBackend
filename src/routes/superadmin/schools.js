@@ -190,12 +190,12 @@ router.get('/:id/health', authenticateUser, requireAnyPermission(PERMISSIONS.SCH
 });
 
 // POST /api/super-admin/schools
-// Requires schools.create permission (Founders, Sales Managers, Sales Executives)
+// Sales roles use the founder-reviewed dossier flow.
 router.post('/', authenticateUser, requirePermission(PERMISSIONS.SCHOOLS_CREATE), async (req, res) => {
   try {
-    if (req.user?.role === ROLES.SALES_EXECUTIVE) {
+    if ((req.superAdmin?.founderRole==='APPROVER' && !req.superAdmin.isSuperAdmin) || [ROLES.SALES_EXECUTIVE, ROLES.SALES_MANAGER, ROLES.TERRITORY_SUPER_ADMIN].includes(req.user?.role)) {
       return res.status(403).json({
-        error: 'Sales executives submit a school dossier for founder review. The school is created only after the tech lead approves it.',
+        error: 'Sales staff submit a school dossier for founder review. A founder or Super Admin must approve it before school creation.',
         code: 'INTAKE_REQUIRED',
       });
     }

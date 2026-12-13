@@ -29,9 +29,11 @@ async function syncFounderDirectory(schoolSql, crmSql) {
   }
   if (ids.length === 0) {
     await crmSql`UPDATE founders SET is_active = false WHERE is_active = true
+      AND NOT EXISTS (SELECT 1 FROM crm_sales_reps s WHERE s.owner_id=founders.id AND s.active)
       AND NOT EXISTS (SELECT 1 FROM crm_territory_reps r WHERE r.owner_id=founders.id)`;
   } else {
     await crmSql`UPDATE founders SET is_active = false WHERE NOT (id = ANY(${ids}::uuid[]))
+      AND NOT EXISTS (SELECT 1 FROM crm_sales_reps s WHERE s.owner_id=founders.id AND s.active)
       AND NOT EXISTS (SELECT 1 FROM crm_territory_reps r WHERE r.owner_id=founders.id)`;
   }
   return { synced: ids.length };

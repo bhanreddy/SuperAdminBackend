@@ -35,7 +35,7 @@ const boundedInt = (key, fallback, ceiling) => {
 };
 
 const config = {
-  port: Number(optional('X_ZOHO_CATALYST_LISTEN_PORT', optional('PORT', '4000'))),
+  port: Number(process.env.X_ZOHO_CATALYST_LISTEN_PORT || 9000),
   // Canonical public backend origin used in certificate verification links.
   // When omitted, document rendering safely derives the current request origin.
   publicBaseUrl: optional('PUBLIC_BASE_URL', ''),
@@ -70,10 +70,19 @@ const config = {
     .map((s) => s.trim())
     .filter(Boolean),
 
+  whatsapp: {
+    secret: optional('WHATSAPP_INTERNAL_SECRET', ''),
+    enabled: flag('WHATSAPP_AUTOMATION_ENABLED', false),
+    testMode: flag('WHATSAPP_TEST_MODE', true),
+    allowlist: optional('WHATSAPP_TEST_ALLOWLIST', '').split(',').map(value => value.trim()).filter(Boolean),
+    timezone: optional('WHATSAPP_TIMEZONE', 'Asia/Kolkata'),
+  },
+
   crmFeatures: {
     prospectReads: flag('CRM_FEATURE_PROSPECT_READS', true),
     importPreview: flag('CRM_FEATURE_IMPORT_PREVIEW', true),
     importExecute: flag('CRM_FEATURE_IMPORT_EXECUTE', false),
+    salesWorkspace: flag('CRM_FEATURE_SALES_WORKSPACE', true),
     salesCommandRead: flag('CRM_FEATURE_SALES_COMMAND_READ', false),
     pilotWrite: flag('CRM_FEATURE_PILOT_WRITE', false),
     trackWrite: flag('CRM_FEATURE_TRACK_WRITE', false),

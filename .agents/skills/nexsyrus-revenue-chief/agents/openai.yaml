@@ -1,0 +1,4 @@
+interface:
+  display_name: "NexSyrus Revenue Chief"
+  short_description: "Coordinate SchoolIMS priorities and founder briefs"
+  default_prompt: "Use $nexsyrus-revenue-chief to coordinate SchoolIMS priorities and founder briefs."

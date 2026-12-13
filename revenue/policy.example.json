@@ -1,0 +1,14 @@
+{
+  "op": "policy",
+  "actor": "REPLACE_WITH_EXISTING_REVENUE_AGENT_UUID",
+  "action": "task",
+  "account": "NexSyrus/SchoolIMS",
+  "channel": "internal",
+  "campaign": "SchoolIMS",
+  "audience": "sales",
+  "currency": "INR",
+  "hours": 4,
+  "limit": 0,
+  "total": 0,
+  "expires": "REPLACE_WITH_AN_EXPLICIT_ISO_INSTANT"
+}

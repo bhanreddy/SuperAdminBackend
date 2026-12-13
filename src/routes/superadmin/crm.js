@@ -42,7 +42,7 @@ async function audit(db, req, entityType, entityId, action, oldValue, newValue) 
 router.get('/overview', async (req, res) => {
   try {
     const scope = scopeOwner(req);
-    const [pipeline, accounts, taskSummary] = await Promise.all([
+    const [pipeline, accounts, taskSummary, openPipeline] = await Promise.all([
       sql`SELECT status, COUNT(*)::int AS count, COALESCE(SUM(deal_value), 0) AS value FROM enquiries
           WHERE (${scope}::uuid IS NULL OR assigned_to = ${scope}) GROUP BY status ORDER BY status`,
       sql`SELECT lifecycle_stage, COUNT(*)::int AS count FROM crm_accounts
@@ -55,13 +55,17 @@ router.get('/overview', async (req, res) => {
         FROM crm_tasks
         WHERE (${scope}::uuid IS NULL OR owner_founder_id = ${scope})
       `,
+      sql`SELECT pipeline_stage_code AS status, currency, COUNT(*)::int AS count,
+          SUM(COALESCE(value_amount,deal_value)) AS value FROM enquiries
+          WHERE outcome='OPEN' AND (${scope}::uuid IS NULL OR assigned_to=${scope})
+          GROUP BY pipeline_stage_code,currency ORDER BY pipeline_stage_code,currency`,
     ]);
     // Scoped founders own their leads directly, so "unassigned" is only
     // meaningful for full super admins triaging the shared inbox.
     const [unassigned] = scope
       ? [{ count: 0 }]
-      : await sql`SELECT COUNT(*)::int AS count FROM enquiries WHERE assigned_to IS NULL AND status NOT IN ('CLOSED','REJECTED')`;
-    return sendResponse(res, 200, { pipeline, accounts, tasks: taskSummary[0], unassigned: unassigned.count });
+      : await sql`SELECT COUNT(*)::int AS count FROM enquiries WHERE assigned_to IS NULL AND outcome='OPEN'`;
+    return sendResponse(res, 200, { pipeline, openPipeline, accounts, tasks: taskSummary[0], unassigned: unassigned.count });
   } catch (err) {
     console.error('CRM overview failed:', err);
     return res.status(500).json({ error: 'Failed to load CRM overview' });

@@ -16,3 +16,6 @@ test_db.js
 .catalyst-build/
 app-config.json
 catalyst-debug.log
+
+# Local Revenue OS data and credentials
+.revenue-local/

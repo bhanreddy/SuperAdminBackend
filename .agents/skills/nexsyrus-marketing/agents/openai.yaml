@@ -1,0 +1,4 @@
+interface:
+  display_name: "NexSyrus Marketing"
+  short_description: "Draft bilingual SchoolIMS campaign material"
+  default_prompt: "Use $nexsyrus-marketing to draft bilingual SchoolIMS campaign material."

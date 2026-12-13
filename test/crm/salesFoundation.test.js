@@ -367,10 +367,10 @@ test('example A wins a school sale and activates only when live', async () => {
   version = (await crmSql`SELECT row_version FROM enquiries WHERE id = ${lead.id}`)[0].row_version;
   const accepted = await api('post', `/api/super-admin/crm/proposal-versions/${revised.body.id}/transition`, tokens.a, { expected_version: version, status: 'ACCEPTED' });
   assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
-  const mutated = await crm.crmSql`
-    UPDATE crm_proposal_versions SET amount = 1 WHERE id = ${proposal.body.version.id}
-  `.then(() => 'updated', (err) => err.message);
-  assert.match(mutated, /immutable/i);
+  // Wait for the rejected write to roll back before the next read on the PGlite socket.
+  await assert.rejects(crmSql.begin(async tx => {
+    await tx`UPDATE crm_proposal_versions SET amount = 1 WHERE id = ${proposal.body.version.id}`;
+  }), /immutable/i);
   version = (await crmSql`SELECT row_version FROM enquiries WHERE id = ${lead.id}`)[0].row_version;
   const won = await api('post', `/api/super-admin/crm/leads/${lead.id}/close`, tokens.a, {
     expected_version: version, outcome: 'WON', value_amount: '110000.00', currency: 'INR',
@@ -437,12 +437,15 @@ test('example B recovers a crashed handoff and keeps loss history', async () => 
     ends_at: new Date(Date.now() + 20000).toISOString(),
   });
   version = (await crmSql`SELECT row_version FROM enquiries WHERE id = ${lead.id}`)[0].row_version;
-  await api('post', `/api/super-admin/crm/demos/${missed.body.id}/finish`, tokens.b, { expected_version: version, status: 'NO_SHOW', result: 'No show' });
+  assert.equal(missed.status, 201, JSON.stringify(missed.body));
+  const noShow = await api('post', `/api/super-admin/crm/demos/${missed.body.id}/finish`, tokens.b, { expected_version: version, status: 'NO_SHOW', result: 'No show' });
+  assert.equal(noShow.status, 200, JSON.stringify(noShow.body));
   version = (await crmSql`SELECT row_version FROM enquiries WHERE id = ${lead.id}`)[0].row_version;
   const lost = await api('post', `/api/super-admin/crm/leads/${lead.id}/close`, tokens.b, {
     expected_version: version, outcome: 'LOST', reason_code: 'BUDGET', notes: 'Budget freeze',
   });
   assert.equal(lost.status, 200, JSON.stringify(lost.body));
+  assert.ok(lost.body.row_version, JSON.stringify(lost.body));
   version = lost.body.row_version;
   const reopened = await api('post', `/api/super-admin/crm/leads/${lead.id}/reopen`, tokens.b, {
     expected_version: version,
@@ -510,9 +513,17 @@ test('example B recovers a crashed handoff and keeps loss history', async () => 
   assert.equal(changed.status, 409);
   const [after] = await schoolSql`SELECT school_count FROM clusters WHERE cluster_id = 'cluster_telangana'`;
   assert.equal(Number(after.school_count), Number(before.school_count) + 1);
+  const duplicate = await api('post', '/api/super-admin/crm/onboarding', tokens.super, {
+    ...payload, idempotency_key: 'duplicate-cluster-onboarding-001',
+  });
+  assert.equal(duplicate.status, 409);
+  assert.equal(duplicate.body.code, 'OPERATION_EXISTS');
+  // Capacity must be tested with a sale that has no prior operation.
+  const [unprovisioned] = await crmSql`INSERT INTO enquiries (name,email,status,outcome,assigned_to,product_vertical)
+    VALUES ('No Room','capacity@example.org','CLOSED','WON',${IDS.founderB},'SCHOOL') RETURNING id`;
   const full = await api('post', '/api/super-admin/crm/onboarding', tokens.super, {
     idempotency_key: 'full-cluster-onboarding-001',
-    enquiry_id: lead.id,
+    enquiry_id: unprovisioned.id,
     vertical: 'SCHOOL',
     cluster_id: 'cluster_full',
     name: 'No Room',

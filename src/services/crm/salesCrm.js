@@ -178,7 +178,7 @@ async function getLead(crmSql, scope, id) {
   `;
   assertLeadAccess(scope, lead);
   const [activities, tasks, demos, proposals, onboarding, closures, history] = await Promise.all([
-    crmSql`SELECT id, activity_type, summary, result, visibility, occurred_at, recorded_at, actor_id FROM crm_activities WHERE enquiry_id = ${id} ORDER BY occurred_at DESC LIMIT 100`,
+    crmSql`SELECT id, activity_type, summary, result, contact_outcome, direction, visibility, occurred_at, recorded_at, actor_id FROM crm_activities WHERE enquiry_id = ${id} ORDER BY occurred_at DESC LIMIT 100`,
     crmSql`SELECT id, title, status, task_type, due_at, owner_founder_id, completed_at, row_version FROM crm_tasks WHERE enquiry_id = ${id} ORDER BY created_at DESC LIMIT 100`,
     crmSql`SELECT * FROM crm_demos WHERE enquiry_id = ${id} ORDER BY starts_at DESC LIMIT 50`,
     crmSql`
@@ -527,6 +527,8 @@ async function closeLead(crmSql, scope, enquiryId, body) {
     const lead = await lockLead(tx, enquiryId, version);
     assertLeadAccess(scope, lead);
     if (lead.outcome !== 'OPEN') throw new CrmError(409, 'Lead is already closed', 'ALREADY_CLOSED');
+    const [pending] = await tx`SELECT id FROM crm_sales_reviews WHERE enquiry_id=${lead.id} AND status='SUBMITTED'`;
+    if (pending && pending.id !== scope.reviewId) throw new CrmError(409, 'Decide the submitted sales review first', 'IN_REVIEW');
     const closedAt = body.closed_at ? new Date(body.closed_at) : new Date();
     if (Number.isNaN(closedAt.getTime())) throw new CrmError(400, 'Invalid close date', 'BAD_TIME');
     let value = lead.value_amount;
@@ -541,7 +543,8 @@ async function closeLead(crmSql, scope, enquiryId, body) {
         SELECT v.id FROM crm_proposal_versions v
         JOIN crm_proposals p ON p.id = v.proposal_id
         WHERE p.enquiry_id = ${lead.id} AND v.status = 'ACCEPTED'
-        ORDER BY v.version_no DESC LIMIT 1
+          AND (${body.proposal_version_id || null}::uuid IS NULL OR v.id=${body.proposal_version_id || null})
+        ORDER BY v.created_at DESC,v.version_no DESC LIMIT 1
       `;
       if (accepted) proposalVersionId = accepted.id;
       else if (body.exception_reason) {
@@ -1248,4 +1251,6 @@ module.exports = {
   reopenTask,
   resolveReview,
   lockLead,
+  saveLead,
+  insertTask,
 };

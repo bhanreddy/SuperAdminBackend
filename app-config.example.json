@@ -4,6 +4,12 @@
   "stack": "node22",
   "memory": 512,
   "catalyst_auth": false,
-  "env_variables": {},
+  "env_variables": {
+    "WHATSAPP_INTERNAL_SECRET": "",
+    "WHATSAPP_AUTOMATION_ENABLED": "true",
+    "WHATSAPP_TEST_MODE": "true",
+    "WHATSAPP_TEST_ALLOWLIST": "",
+    "WHATSAPP_TIMEZONE": "Asia/Kolkata"
+  },
   "scripts": {}
 }

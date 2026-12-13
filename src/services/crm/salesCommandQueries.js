@@ -173,7 +173,7 @@ function metricPredicate(sql, ctx) {
     case 'demo_scheduled':
       return sql`EXISTS (
         SELECT 1 FROM crm_demos d
-        WHERE d.enquiry_id = e.id AND d.created_at >= ${from} AND d.created_at < ${to}
+        WHERE d.enquiry_id = e.id AND d.booked AND d.created_at >= ${from} AND d.created_at < ${to}
       )`;
     case 'demo_completed':
     case 'demo_cancelled':
@@ -314,10 +314,10 @@ async function countMetrics(sql, ctx) {
           AND h.to_code = 'QUALIFIED' AND h.entered_at >= ${prevFrom} AND h.entered_at < ${prevTo}
       ))::int AS qualified_prev,
       COUNT(*) FILTER (WHERE EXISTS (
-        SELECT 1 FROM crm_demos d WHERE d.enquiry_id = e.id AND d.created_at >= ${from} AND d.created_at < ${to}
+        SELECT 1 FROM crm_demos d WHERE d.enquiry_id = e.id AND d.booked AND d.created_at >= ${from} AND d.created_at < ${to}
       ))::int AS demo_scheduled,
       COUNT(*) FILTER (WHERE EXISTS (
-        SELECT 1 FROM crm_demos d WHERE d.enquiry_id = e.id AND d.created_at >= ${prevFrom} AND d.created_at < ${prevTo}
+        SELECT 1 FROM crm_demos d WHERE d.enquiry_id = e.id AND d.booked AND d.created_at >= ${prevFrom} AND d.created_at < ${prevTo}
       ))::int AS demo_scheduled_prev,
       COUNT(*) FILTER (WHERE EXISTS (
         SELECT 1 FROM crm_demos d WHERE d.enquiry_id = e.id AND d.completed_at >= ${from} AND d.completed_at < ${to}

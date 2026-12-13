@@ -13,6 +13,12 @@ const {
 
 const router = express.Router();
 router.use(authenticateUser);
+router.use((req,res,next)=>{
+  if (req.method !== 'GET' && req.superAdmin?.founderRole === 'APPROVER' && !req.superAdmin.isSuperAdmin) {
+    return res.status(403).json({error:'A founder or Super Admin must review a school dossier.'});
+  }
+  next();
+});
 
 function sendIntakeError(res, err, fallback) {
   const status = err.status || 500;

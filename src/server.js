@@ -18,6 +18,8 @@ const { startSchoolPackageWorker, stopSchoolPackageWorker } = require('./service
 
 assertTrackingStartup();
 
+const { startRevenueWorker } = require('./services/crm/revenueWorkspace');
+let stopRevenueWorker = () => {};
 const notificationWorker = require('./services/notifications').worker;
 const app = createApp();
 const PORT = config.port;
@@ -27,9 +29,12 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`   Health check: http://localhost:${PORT}/  or  /health`);
   console.log(`   API prefix:   http://localhost:${PORT}/api/super-admin/`);
   console.log(`   Medical API:  http://localhost:${PORT}/api/v1/medical/\n`);
+  // Bind first. Import the ESM socket library only when a saved or requested session needs it.
+  if (config.whatsapp.secret) void require('./services/whatsapp/whatsappManager').whatsappManager.restore();
   startTerritoryRouter();
   notificationWorker.start();
   startCrmAutomationWorker();
+  stopRevenueWorker = startRevenueWorker();
   startImportWorker();
   startPayrollAutomationWorker();
   syncLegacyFounders(sql).catch((err) => console.error('[server] Founder sync error:', err.message));
@@ -40,8 +45,10 @@ app.listen(PORT, '0.0.0.0', () => {
 });
 
 process.on('SIGTERM', () => {
+  void require('./services/whatsapp/whatsappManager').whatsappManager.shutdown();
   stopTerritoryRouter();
   void notificationWorker.stop();
   stopImportWorker();
+  stopRevenueWorker();
   stopSchoolPackageWorker();
 });

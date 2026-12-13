@@ -1,0 +1,3 @@
+source_id,school,branch,group_id,group_name,city,email,source,verified,campaign,utm_source,utm_medium,utm_campaign,utm_term,utm_content,ad_id,click_id,note
+fixture-101,Sample School,East,fixture-g1,Sample Group,Sample City,east@example.invalid,synthetic register,,,,,,,,,,Training only
+fixture-102,Sample School,West,fixture-g1,Sample Group,Sample City,west@example.invalid,synthetic register,,,,,,,,,,Training only

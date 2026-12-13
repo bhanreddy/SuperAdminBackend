@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="stylesheet" href="/styles.css" />
+    <title>SchoolIMS · Request a walkthrough</title>
+  </head>
+  <body class="center">
+    <main class="card intro">
+      <div class="brand"><img src="/logo.png" alt="" />NexSyrus</div>
+      <p class="tag">SchoolIMS · Local preview</p>
+      <h1>What would you like to see?</h1>
+      <p>
+        For school office staff and adult decision-makers. Please use office details only. No student
+        information.
+      </p>
+      <form id="lead">
+        <label>School<input required maxlength="140" name="school" /></label
+        ><label>Branch or campus<input name="branch" required /></label
+        ><label>Office email<input type="email" name="email" required /></label
+        ><label
+          >What should the walkthrough cover?<textarea name="note" maxlength="500" required></textarea></label
+        ><label class="trap" aria-hidden="true"
+          >Website<input name="website" tabindex="-1" autocomplete="off"
+        /></label>
+        <label class="check"
+          ><input type="checkbox" required name="adult" />I am an adult representing this school.</label
+        ><label class="check"
+          ><input type="checkbox" required name="permission" />NexSyrus may email this office about this
+          request only.</label
+        >
+        <button class="primary">Request a walkthrough</button>
+        <p role="status"></p>
+      </form>
+    </main>
+    <script src="/lead.js"></script>
+  </body>
+</html>

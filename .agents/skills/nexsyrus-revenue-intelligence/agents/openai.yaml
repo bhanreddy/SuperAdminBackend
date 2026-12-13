@@ -1,0 +1,4 @@
+interface:
+  display_name: "NexSyrus Revenue Intelligence"
+  short_description: "Audit cohorts, collections and acquisition costs"
+  default_prompt: "Use $nexsyrus-revenue-intelligence to audit cohorts, collections and acquisition costs."

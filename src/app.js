@@ -22,6 +22,7 @@ function createApp() {
       }),
     );
   }
+  app.use('/api/super-admin/revenue-os/command', express.json({ limit: '3mb' }));
   app.use(express.json({ limit: '2mb' }));
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));
   app.use(requestLogger);

@@ -1,0 +1,4 @@
+interface:
+  display_name: "NexSyrus Sales Operations"
+  short_description: "Prepare demos, proposals and owned follow-ups"
+  default_prompt: "Use $nexsyrus-sales-ops to prepare demos, proposals and owned follow-ups."
