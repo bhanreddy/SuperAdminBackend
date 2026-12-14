@@ -104,7 +104,8 @@ if (require.main === module)
       return body.session.access_token;
     };
 
-    await http.get(prefix + '/view/index.html').expect(200);
+    await http.get(prefix + '/view/index.html').expect(200)
+      .expect('Content-Security-Policy', /(?:^|; )frame-ancestors https:\/\/founderconsole\.nexsyrus\.com(?: |$)/);
     await http.get(prefix + '/view/bridge.js').expect(200);
     await http.get(prefix + '/view/lead.html').expect(404);
     await http

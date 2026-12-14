@@ -17,6 +17,12 @@ const files = new Map([
 
 const router = express.Router();
 
+const viewPolicy =
+  "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'";
+const frameAncestors = process.env.X_ZOHO_CATALYST_LISTEN_PORT
+  ? 'https://founderconsole.nexsyrus.com'
+  : 'https://founderconsole.nexsyrus.com http://localhost:8081 http://127.0.0.1:8081';
+
 // Only the static presentation is public. All reads and mutations require
 // the current SuperAdmin session and go through the authenticated API.
 router.get('/view/*', (req, res) => {
@@ -26,8 +32,9 @@ router.get('/view/*', (req, res) => {
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
-    'Content-Security-Policy':
-      "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'",
+    'Content-Security-Policy': file === 'web/index.html'
+      ? `${viewPolicy}; frame-ancestors ${frameAncestors}`
+      : viewPolicy,
   });
   return res.sendFile(path.resolve(root, file));
 });
