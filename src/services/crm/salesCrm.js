@@ -69,7 +69,9 @@ async function saveLead(tx, lead, patch) {
       closed_at = ${next.closed_at},
       value_amount = ${next.value_amount},
       deal_value = ${next.deal_value},
-      next_action_task_id = ${next.next_action_task_id},
+      -- Only queue the deferred designation guard for an actual change. An interaction
+      -- may replace a task later in this transaction, before deferred guards run.
+      ${lead.next_action_task_id === next.next_action_task_id ? tx`` : tx`next_action_task_id = ${next.next_action_task_id},`}
       territory_id = ${next.territory_id},
       acquisition_channel_id = ${next.acquisition_channel_id},
       campaign_name = ${next.campaign_name},

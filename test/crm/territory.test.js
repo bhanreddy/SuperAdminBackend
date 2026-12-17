@@ -150,6 +150,12 @@ test('territory import, private HTTP access, visit replay, route release and ass
   const arun=own.body.rows.find((row)=>row.priority==='A');
   const naveen=(await request('Naveen','/territory/schools')).body.rows[0];
   assert.ok(arun && naveen);
+  const contactsPage = await request('Arun','/territory/today?kind=FIRST_CONTACT');
+  assert.equal(contactsPage.status,200);
+  assert.ok(contactsPage.body.rows.every(row=>row.kind==='FIRST_CONTACT'));
+  const afterContacts = await request('Arun','/territory/today?kind=FIRST_CONTACT&offset=1');
+  assert.deepEqual(afterContacts.body.rows.slice(0,59),contactsPage.body.rows.slice(1));
+  assert.equal((await request('Arun','/territory/today?kind=INVALID')).status,422);
   const mandals=await request('Arun','/territory/schools/mandals');
   assert.equal(mandals.status,200);
   assert.deepEqual(new Set(mandals.body.map((mandal)=>mandal.toLowerCase())),
@@ -204,6 +210,9 @@ test('territory import, private HTTP access, visit replay, route release and ass
   assert.equal((await importCandidates(crm.sql,managerScope,mapCandidate)).candidates,0);
   const pendingSchool=await request('Arun',`/territory/schools/${arun.account_id}`);
   assert.equal(pendingSchool.body.pin_state,'CANDIDATE');
+  const candidates=await request('Arun','/territory/schools?pin=CANDIDATE');
+  assert.ok(candidates.body.rows.some(row=>row.account_id===arun.account_id));
+  assert.ok(candidates.body.rows.every(row=>row.pin_state==='CANDIDATE'));
   const noGps=await request('Arun',`/territory/schools/${arun.account_id}/pin`,'PUT',{
     method:'GPS',lat:16.87,lng:77.62,accuracy:100,captured_at:new Date().toISOString(),client_key:randomUUID()});
   assert.equal(noGps.status,422);
@@ -240,6 +249,15 @@ test('territory import, private HTTP access, visit replay, route release and ass
   assert.equal((await request('Arun',`/territory/schools/${arun.account_id}/events`,'POST',{
     kind:'WHATSAPP_PREFLIGHT',phone:published.mobile,client_key:randomUUID(),
   })).status,200);
+  const record=(await request('Arun',`/territory/schools/${arun.account_id}`)).body;
+  const outreach={kind:'OUTREACH_RESULT',phone:published.mobile,result:'REPLIED',client_key:randomUUID(),
+    next_step:{mode:'keep',task_id:record.opportunity.task_id}};
+  const urlEvents=`/territory/schools/${arun.account_id}/events`;
+  const reply=await request('Arun',urlEvents,'POST',outreach);
+  assert.equal(reply.status,200,JSON.stringify(reply.body));
+  assert.equal((await request('Arun',urlEvents,'POST',outreach)).body.id,reply.body.id);
+  const activity=await crm.sql`SELECT id FROM crm_activities WHERE enquiry_id=${record.opportunity.id} AND activity_type='CUSTOMER_MESSAGE'`;
+  assert.equal(activity.length,1);
   const demoKey=randomUUID();
   const demoTime=new Date(Date.now()+86_400_000).toISOString();
   const demo=await request('Arun',`/territory/schools/${arun.account_id}/demos`,'POST',{

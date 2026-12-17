@@ -128,7 +128,9 @@ test('SchoolIMS rep, manager and founder work through one deal with one visit, a
     remote_reason: 'GPS denied',
     client_key: 'visit-replay-test',
   });
-  const form = { visit_form: { outcome: 'DEMO', next_action: 'PROPOSAL', followup_date: field.kolkataDate(1) } };
+  const form = {
+    visit_form: { outcome: 'DEMO', next_action: 'PROPOSAL', followup_date: field.kolkataDate(1) },
+  };
   await field.completeVisit(db, scope, visit.id, form);
   await field.completeVisit(db, scope, visit.id, form);
   const saved = await get();
@@ -141,7 +143,12 @@ test('SchoolIMS rep, manager and founder work through one deal with one visit, a
   await assert.rejects(act('stage', { expected_version: before.lead.version, stage: 'QUALIFIED' }), {
     code: 'VERSION_CONFLICT',
   });
-  await act('complete', { task_id: follow.crm_task_id, task_version: 1, title: 'Book review', due_at: future });
+  await act('complete', {
+    task_id: follow.crm_task_id,
+    task_version: 1,
+    title: 'Book review',
+    due_at: future,
+  });
   assert.equal((await field.listFollowups(db, scope)).length, 0);
   await act('contact', {
     name: 'Example Principal',
@@ -166,7 +173,10 @@ test('SchoolIMS rep, manager and founder work through one deal with one visit, a
   });
   await act('finish_demo', { demo_id: planned.id, status: 'NO_SHOW', note: 'No attendees' });
   assert.equal((await list(db, rep, { view: 'demos' })).total, 0);
+  assert.equal((await get()).lead.stage, 'CONTACTED');
   await act('stage', { stage: 'QUALIFIED' });
+  assert.equal((await get()).lead.stage, 'DEMO');
+  assert.equal((await get()).history.filter((h) => h.to_code === 'DEMO').length, 1);
   await act('stage', { stage: 'DEMO' });
   await act('profile', {
     priority: 'HIGH',
@@ -182,7 +192,11 @@ test('SchoolIMS rep, manager and founder work through one deal with one visit, a
     validity_date: field.kolkataDate(10),
   };
   assert.equal(priceQuote(quote).total, 126000);
-  for (const [plan, rate] of [['Core', 15], ['Premium', 21], ['Elite', 24]]) {
+  for (const [plan, rate] of [
+    ['Core', 15],
+    ['Premium', 21],
+    ['Elite', 24],
+  ]) {
     assert.equal(priceQuote({ ...quote, plan }).rate, rate);
   }
   assert.throws(() => priceQuote({ ...quote, plan: 'Standard' }));
@@ -197,11 +211,15 @@ test('SchoolIMS rep, manager and founder work through one deal with one visit, a
   );
   const send = { version_id: v.version_id, status: 'SENT' };
   await assert.rejects(act('quote_status', send), { code: 'APPROVAL_REQUIRED' });
-  await assert.rejects(act('review_quote', { ...send, decision: 'APPROVED' }, team), { code: 'SCOPE_DENIED' });
+  await assert.rejects(act('review_quote', { ...send, decision: 'APPROVED' }, team), {
+    code: 'SCOPE_DENIED',
+  });
   assert.equal((await list(db, boss, { view: 'quotes' })).total, 1);
   await act('review_quote', { ...send, decision: 'APPROVED' }, boss);
   await act('quote_status', send);
+  assert.equal((await get()).lead.stage, 'PROPOSAL');
   await act('stage', { stage: 'PROPOSAL' });
+  assert.equal((await get()).history.filter((h) => h.to_code === 'PROPOSAL').length, 1);
   const pilot = async (transition) => {
     const pilot = (await get()).pilots[0];
     await act('pilot', {
@@ -245,6 +263,9 @@ test('SchoolIMS rep, manager and founder work through one deal with one visit, a
     ),
     { code: 'IN_REVIEW' }
   );
+  assert.equal((await detail(db, team, id)).reviews[0].can_decide, false);
+  assert.equal((await list(db, team, { view: 'team_reviews' })).total, 0);
+  await assert.rejects(act('review', request, team), { code: 'SCOPE_DENIED' });
   await assert.rejects(act('review', request), { code: 'SCOPE_DENIED' });
   assert.equal((await act('review', request, boss)).status, 'FAILED');
   assert.equal((await get()).lead.outcome, 'WON');
@@ -277,6 +298,51 @@ test('SchoolIMS rep, manager and founder work through one deal with one visit, a
       { action, expected_version: (await next()).lead.version, ...data },
       services
     );
+  const nextId = (await next()).lead.next;
+  const call = { type: 'CALL', result: 'NO_ANSWER', note: 'Will try a second time' };
+  await command('activity', { ...call, next_step: { mode: 'keep', task_id: nextId } });
+  assert.equal((await next()).lead.stage, 'NEW');
+  await assert.rejects(command('stage', { stage: 'CONTACTED' }));
+  await assert.rejects(
+    command('activity', {
+      ...call,
+      result: 'CONNECTED',
+      next_step: {
+        mode: 'plan',
+        task_id: randomUUID(),
+        title: 'Discuss quote',
+        due_at: future,
+      },
+    }),
+    { code: 'VERSION_CONFLICT' }
+  );
+  assert.equal((await next()).milestones.contacted, false);
+  await command('activity', {
+    ...call,
+    result: 'CONNECTED',
+    next_step: {
+      mode: 'plan',
+      task_id: nextId,
+      title: 'Discuss quote',
+      due_at: future,
+    },
+  });
+  const contacted = await next();
+  assert.equal(contacted.lead.stage, 'CONTACTED');
+  assert.notEqual(contacted.lead.next, nextId);
+  assert.equal(contacted.tasks.find((t) => t.id === nextId).status, 'CANCELLED');
+  await command('activity', {
+    ...call,
+    next_step: { mode: 'pause', reason: 'School closed', task_id: contacted.lead.next, due_at: future },
+  });
+  assert.equal((await next()).park.reason, 'School closed');
+  await assert.rejects(command('activity', { ...call, next_step: { mode: 'keep' } }), {
+    code: 'NEXT_ACTION_REQUIRED',
+  });
+  await command('activity', {
+    ...call,
+    next_step: { mode: 'plan', title: 'Share proposal', due_at: future },
+  });
   // An old rep client still submits the former top-tier name without a version.
   await command('quote', { ...quote, plan_version: undefined });
   const first = (await next()).proposals[0];
@@ -284,6 +350,16 @@ test('SchoolIMS rep, manager and founder work through one deal with one visit, a
   assert.equal(first.snapshot.plan, 'Elite');
   assert.equal(first.snapshot.rate, 24);
   await command('quote_status', { version_id: first.version_id, status: 'SENT' });
+  assert.equal((await next()).lead.stage, 'CONTACTED');
+  assert.equal((await next()).milestones.sent, true);
+  await command('demo', {
+    due_at: future,
+    note: 'Early demo',
+    next_step: { mode: 'keep', task_id: (await next()).lead.next },
+  });
+  assert.equal((await next()).lead.stage, 'CONTACTED');
+  await command('stage', { stage: 'QUALIFIED' });
+  assert.equal((await next()).lead.stage, 'PROPOSAL');
   await command('quote', { ...quote, students: 701, custom_terms: 'Extra training' });
   const [revision, previous] = (await next()).proposals;
   assert.equal(revision.version_no, 2);
@@ -305,14 +381,27 @@ test('SchoolIMS rep, manager and founder work through one deal with one visit, a
     code: 'APPROVAL_REQUIRED',
   });
   await command('submit', { outcome: 'LOST', reason_code: 'BUDGET', evidence: 'Principal deferred budget' });
+  assert.equal((await list(db, team, { view: 'team_reviews' })).team_reviews, 1);
+  assert.equal((await list(db, team, { view: 'team_reviews' })).rows[0].id, second.id);
+  assert.equal((await list(db, rep, { view: 'team_reviews' })).total, 0);
+  assert.equal((await detail(db, team, second.id)).reviews[0].can_decide, true);
+  assert.equal((await next()).reviews[0].can_decide, false);
+  await dir`UPDATE internal_users SET manager_id=NULL WHERE id=${a}`;
+  const formerManager = await access(manager, 'SALES_MANAGER');
+  assert.equal((await list(db, formerManager, { view: 'team_reviews' })).total, 0);
+  await assert.rejects(
+    command('review', { review_id: (await next()).reviews[0].id, decision: 'APPROVED' }, formerManager),
+    { code: 'NOT_FOUND' }
+  );
+  await dir`UPDATE internal_users SET manager_id=${manager} WHERE id=${a}`;
   await command(
     'review',
     { review_id: (await next()).reviews[0].id, decision: 'CHANGES_REQUESTED', note: 'Verify funding' },
-    boss
+    team
   );
   assert.equal((await next()).lead.outcome, 'OPEN');
   await command('submit', { outcome: 'LOST', reason_code: 'BUDGET', evidence: 'Confirmed next year' });
-  await command('review', { review_id: (await next()).reviews[0].id, decision: 'APPROVED' }, boss);
+  await command('review', { review_id: (await next()).reviews[0].id, decision: 'APPROVED' }, team);
   assert.equal((await list(db, team, { view: 'lost' })).total, 1);
   await assert.rejects(command('reopen', { note: 'Funding approved', due_at: future }, team), {
     code: 'SCOPE_DENIED',
@@ -331,6 +420,24 @@ test('SchoolIMS rep, manager and founder work through one deal with one visit, a
   assert.equal((await list(db, rep, { view: 'nurture' })).total, 1);
   await command('task', { due_at: future, title: 'Call principal' });
   assert.equal((await list(db, rep, { view: 'nurture' })).total, 0);
+  const disqualify = (await next()).reasons.find((r) => r.outcome === 'DISQUALIFIED');
+  await command(
+    'submit',
+    { outcome: 'DISQUALIFIED', reason_code: disqualify.code, evidence: 'Not a school' },
+    team
+  );
+  const ownReview = (await detail(db, team, second.id)).reviews[0];
+  assert.equal(ownReview.own_submission, true);
+  assert.equal(ownReview.can_decide, false);
+  assert.equal((await list(db, team, { view: 'team_reviews' })).total, 0);
+  await assert.rejects(command('review', { review_id: ownReview.id, decision: 'APPROVED' }, team), {
+    code: 'SCOPE_DENIED',
+  });
+  await command(
+    'review',
+    { review_id: ownReview.id, decision: 'REJECTED', note: 'School is eligible' },
+    boss
+  );
   await command('assign', { owner_id: b }, boss);
   await assert.rejects(next(), { code: 'NOT_FOUND' });
   assert.equal((await list(db, other, {})).total, 1);

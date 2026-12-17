@@ -1,4 +1,4 @@
-const { visible, getScopedLead, check } = require('./salesAccess');
+const { visible, getScopedLead, check, delegatedReports, mayDecide } = require('./salesAccess');
 const { getLead } = require('./salesCrm');
 const { STAGE_STALE_DAYS } = require('./salesCommandRules');
 const { today } = require('./salesQuotes');
@@ -7,6 +7,7 @@ const config = require('../../config/env');
 const permissions = (a) => ({
   write: a.canWrite,
   review: a.canReview,
+  review_losses: a.manager,
   assign: a.platform,
   manage: a.manager || a.platform,
   capture: a.canWrite && !a.territory,
@@ -22,7 +23,14 @@ async function list(db, access, q) {
       .slice(0, 100) +
     '%';
   const day = today();
+  const reports = delegatedReports(access);
+  const delegated = db`review_status='SUBMITTED' AND review_outcome IN ('LOST','DISQUALIFIED')
+    AND EXISTS (SELECT 1 FROM unnest(${reports.map((r) => r.id)}::uuid[],
+      ${reports.map((r) => r.owner_id)}::uuid[]) AS rep(uid,owner_id)
+      WHERE rep.uid=review_author AND rep.owner_id=assigned_to)`;
   const condition = {
+    team_reviews: delegated,
+    proposals: db`outcome='OPEN' AND quote_status IS NOT NULL`,
     open: db`outcome='OPEN'`,
     overdue: db`outcome='OPEN' AND due_at<now()`,
     today: db`outcome='OPEN' AND due_at>=now() AND (due_at AT TIME ZONE 'Asia/Kolkata')::date=${day}::date`,
@@ -49,7 +57,7 @@ async function list(db, access, q) {
     SELECT e.id,e.account_id,e.assigned_to,e.next_action_task_id,e.pipeline_stage_code AS stage,e.outcome,
       COALESCE(NULLIF(e.organization,''),e.name) AS name,e.currency,COALESCE(e.value_amount,e.deal_value) AS amount,
       e.stage_entered_at,e.updated_at,f.full_name AS owner,COALESCE(p.confidence,'PIPELINE') AS confidence,
-      COALESCE(p.priority,'MEDIUM') AS priority,p.expected_close,p.renewal_date,r.status AS review_status,
+      COALESCE(p.priority,'MEDIUM') AS priority,p.expected_close,p.renewal_date,r.status AS review_status,r.submitted_by AS review_author,r.outcome AS review_outcome,
       v.approval,v.status AS quote_status,v.validity_date,task.title,task.due_at,
       e.next_action_task_id IS NULL AND COALESCE((SELECT x.expires_at>now() FROM crm_next_action_exceptions x
         WHERE x.enquiry_id=e.id ORDER BY created_at DESC LIMIT 1),false) AS parked,
@@ -60,7 +68,7 @@ async function list(db, access, q) {
     FROM enquiries e LEFT JOIN founders f ON f.id=e.assigned_to LEFT JOIN crm_deal_profiles p ON p.enquiry_id=e.id
     LEFT JOIN LATERAL (SELECT t.due_at,t.title FROM crm_tasks t WHERE t.enquiry_id=e.id AND t.status IN ('OPEN','IN_PROGRESS')
       AND t.task_type IN ('CALL','FOLLOW_UP','EMAIL','MEETING') ORDER BY t.due_at,t.id LIMIT 1) task ON true
-    LEFT JOIN LATERAL (SELECT status FROM crm_sales_reviews WHERE enquiry_id=e.id ORDER BY submitted_at DESC LIMIT 1) r ON true
+    LEFT JOIN LATERAL (SELECT status,submitted_by,outcome FROM crm_sales_reviews WHERE enquiry_id=e.id ORDER BY submitted_at DESC LIMIT 1) r ON true
     LEFT JOIN LATERAL (SELECT z.status,z.validity_date,c.approval FROM crm_proposals a JOIN crm_proposal_versions z ON z.proposal_id=a.id
       LEFT JOIN crm_sales_quotes c ON c.version_id=z.id WHERE a.enquiry_id=e.id ORDER BY z.created_at DESC,z.version_no DESC LIMIT 1) v ON true
     WHERE ${visible(db, access)} AND (${q.owner || null}::uuid IS NULL OR e.assigned_to=${q.owner || null})
@@ -84,7 +92,7 @@ async function list(db, access, q) {
       (attention='Overdue') DESC NULLS LAST,
       (priority='HIGH') DESC,due_at NULLS LAST,updated_at DESC,id LIMIT 60 OFFSET ${offset})
   SELECT (SELECT count(*)::int FROM filtered) AS total,
-    (SELECT COALESCE(jsonb_agg(to_jsonb(page)-'updated_at'-'next_action_task_id'), '[]') FROM page) AS rows,
+    (SELECT COALESCE(jsonb_agg(to_jsonb(page)-'updated_at'-'next_action_task_id'-'review_author'), '[]') FROM page) AS rows,
     (SELECT count(*)::int FROM deals WHERE outcome='OPEN') AS open,
     (SELECT count(*)::int FROM deals WHERE ${condition.overdue}) AS overdue,
     (SELECT count(*)::int FROM deals WHERE ${condition.today}) AS today,
@@ -92,6 +100,9 @@ async function list(db, access, q) {
     (SELECT count(*)::int FROM deals WHERE ${condition.reviews}) AS reviews,
     (SELECT count(*)::int FROM deals WHERE ${condition.quotes}) AS quotes,
     (SELECT count(*)::int FROM deals WHERE ${condition.failed}) AS failed,
+    (SELECT count(*)::int FROM deals WHERE ${delegated}) AS team_reviews,
+    (SELECT count(*)::int FROM deals WHERE ${condition.demos}) AS demos,
+    (SELECT count(*)::int FROM deals WHERE ${condition.expiring}) AS expiring,
     (SELECT jsonb_object_agg(stage,n) FROM (SELECT stage,count(*) n FROM filtered GROUP BY stage) s) AS stages,
     (SELECT jsonb_object_agg(currency,amount) FROM (SELECT currency,sum(amount)::text amount FROM deals
       WHERE outcome='OPEN' AND currency IS NOT NULL AND amount IS NOT NULL GROUP BY currency) m) AS value`;
@@ -133,7 +144,7 @@ async function detail(db, access, id) {
       v.sent_recorded_at,c.snapshot,c.approval,c.review_note,c.response_note
       FROM crm_proposals p JOIN crm_proposal_versions v ON v.proposal_id=p.id LEFT JOIN crm_sales_quotes c ON c.version_id=v.id
       WHERE p.enquiry_id=${id} ORDER BY v.created_at DESC,v.version_no DESC LIMIT 60`;
-    const reviews = await tx`SELECT id,status,evidence,reason_code,outcome,submitted_at,review_note,failure_reason,
+    const reviews = await tx`SELECT id,status,evidence,reason_code,outcome,submitted_at,submitted_by,review_note,failure_reason,
       CASE WHEN ${access.canReview} OR submitted_by=${access.actor.id} THEN dossier END AS dossier,
       intelligence->>'brief' AS brief,intelligence->'warnings' AS warnings,updated_at
       FROM crm_sales_reviews WHERE enquiry_id=${id} ORDER BY submitted_at DESC LIMIT 20`;
@@ -173,11 +184,15 @@ async function detail(db, access, id) {
       contacts,
       stages,
       reasons,
-      reviews,
+      reviews: reviews.map((review) => {
+        const { submitted_by, ...fields } = review;
+        return { ...fields, can_decide: mayDecide(access, lead, review), own_submission: submitted_by === access.actor.id };
+      }),
+      milestones: await require('./salesProgress').milestones(tx, lead),
       visit,
       school,
       team: access.team,
-      park,
+      park: lead.next_action_task_id ? undefined : park,
     };
   });
 }

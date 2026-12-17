@@ -323,7 +323,7 @@ async function completeVisit(sql, scope, visitId, body = {}) {
     }
     const leadId = await require('./visitPipeline').linkVisit(tx, scope.actor, updated, updated.checkout_at,
       scope.kind === 'platform' ? null : scope.founderId,
-      form?.form.next_visit_date ? form.form.next_visit_date + 'T08:00:00+05:30' : null);
+      form?.form.next_visit_date ? form.form.next_visit_date + 'T08:00:00+05:30' : null, body.visit_form?.next_step);
     updated.lead_id = leadId;
     if (form) await scheduleSchoolRevisit(tx, updated, form.form.next_visit_date, scope.actor || {});
     return { visit: updated };
@@ -721,7 +721,10 @@ async function getVisit(sql, scope, visitId) {
   const contacts = visit.school_account_id ? await sql`
     SELECT id,full_name,role_title FROM crm_contacts WHERE account_id=${visit.school_account_id}
       AND archived_at IS NULL ORDER BY is_primary DESC,created_at DESC LIMIT 25` : [];
-  return { ...visit, contacts };
+  const sales = await require('./visitPipeline').visitOpportunity(
+    sql, visit.school_account_id, visit.executive_id, visit.lead_id || null
+  );
+  return { ...visit, contacts, ...sales };
 }
 
 module.exports = {

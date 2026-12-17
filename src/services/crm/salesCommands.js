@@ -4,6 +4,7 @@ const { quoteCommand, dateOnly } = require('./salesQuotes');
 const sales = require('./salesCrm');
 const pilots = require('./pilots');
 const reviews = require('./salesReviews');
+const { advance, confirmStep, milestones } = require('./salesProgress');
 const contacts = require('./contactService');
 const prospects = require('./prospects');
 const { normalizeSchool } = require('./normalization');
@@ -127,7 +128,7 @@ async function runCommand(db, directory, access, id, b, services) {
     check(lead.outcome === 'OPEN', 'This deal is closed', 'LEAD_CLOSED', 409);
     check(
       !pending || ['activity', 'coach', 'task', 'complete', 'reschedule_task'].includes(b.action),
-      'Awaiting founder review. Request changes to edit this deal.',
+      'Awaiting review. Request changes to edit this deal.',
       'IN_REVIEW',
       409
     );
@@ -172,7 +173,7 @@ async function runCommand(db, directory, access, id, b, services) {
           summary: coach ? 'Coaching · ' + String(b.note || '').trim() : b.note,
           contact_outcome: coach ? 'NOT_APPLICABLE' : b.result,
           direction: type === 'NOTE' ? 'INTERNAL' : b.result === 'RECEIVED' ? 'INBOUND' : 'OUTBOUND',
-          follow_up: b.due_at ? nextAction(b, owner) : undefined,
+          follow_up: !b.next_step && b.due_at ? nextAction(b, owner) : undefined,
         });
         break;
       }
@@ -228,6 +229,10 @@ async function runCommand(db, directory, access, id, b, services) {
       }
       case 'stage':
         check(lead.next_action_task_id, 'Schedule a next action before advancing');
+        if (lead.pipeline_stage_code === 'NEW' && b.stage === 'CONTACTED')
+          check((await milestones(tx, lead)).contacted, 'Record a confirmed conversation first');
+        if (lead.pipeline_stage_code === 'DEMO' && b.stage === 'PROPOSAL')
+          check((await milestones(tx, lead)).sent, 'Record delivery of an approved quote first');
         await sales.moveStage(commandDb, scope, id, { ...common, stage: b.stage, reason: b.note });
         break;
       case 'demo':
@@ -303,6 +308,15 @@ async function runCommand(db, directory, access, id, b, services) {
       default:
         check(false, 'Unknown sales action');
     }
+    const interaction = b.action === 'activity' && b.type !== 'NOTE';
+    const demo = ['demo', 'reschedule_demo', 'finish_demo'].includes(b.action);
+    const delivered = b.action === 'quote_status' && b.status === 'SENT';
+    if (interaction || demo || delivered)
+      await confirmStep(tx, scope, id, b.next_step);
+    if (interaction || demo || delivered || (b.action === 'stage' &&
+        ((lead.pipeline_stage_code === 'CONTACTED' && b.stage === 'QUALIFIED') ||
+        (lead.pipeline_stage_code === 'QUALIFIED' && b.stage === 'DEMO'))))
+      await advance(tx, scope, id);
     await contacts.writeAudit(tx, access.actor, 'enquiry', b.action.toUpperCase(), id, { version });
   });
   if (completed?.operation)

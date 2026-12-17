@@ -111,6 +111,8 @@ async function listSchools(sql, scope, query) {
   const mandal = note(query.mandal, 120);
   const cluster = note(query.cluster, 120);
   const priority = note(query.priority, 1);
+  const pin = note(query.pin, 16);
+  required(!pin || ['CANDIDATE','VERIFIED','UNVERIFIED'].includes(pin), 'Choose a campus pin state');
   const outcome = note(query.outcome, 25);
   required(!outcome || outcome === 'NO_VISIT' || TERRITORY_VISIT_FILTERS.includes(outcome), 'Choose a valid visit outcome filter');
   const after = note(query.after, 100);
@@ -135,6 +137,7 @@ async function listSchools(sql, scope, query) {
       AND (${district}::text IS NULL OR lower(t.district)=lower(${district}))
       AND (${mandal}::text IS NULL OR lower(btrim(t.mandal))=lower(${mandal}))
       AND (${cluster}::text IS NULL OR lower(t.cluster)=lower(${cluster}))
+      AND (${pin}::text IS NULL OR t.pin_state=${pin})
       AND (${priority}::text IS NULL OR t.priority=${priority})
       AND (${outcome}::text IS NULL OR COALESCE(last_visit.visit_outcome,'NO_VISIT')=${outcome})
     ORDER BY t.source_id LIMIT ${limit + 1}`;
@@ -169,6 +172,9 @@ async function getSchool(sql, scope, accountId) {
     const demos = await tx`
       SELECT id,starts_at,ends_at,status,agenda FROM crm_demos WHERE account_id=${accountId} AND status='SCHEDULED'
       ORDER BY starts_at LIMIT 20`;
+    const sales = scope.manager && !scope.actor.platform ? {} :
+      await require('./visitPipeline').visitOpportunity(tx, accountId, school.owner_founder_id);
+    const last = visits.find(v => v.status === 'COMPLETED');
     const { data, ...safe } = school;
     const denied = await tx`
       SELECT DISTINCT details->>'phone' AS phone FROM crm_territory_events WHERE account_id=${accountId}
@@ -177,6 +183,7 @@ async function getSchool(sql, scope, accountId) {
     const suppressMobile = blocked.has(school.mobile) ||
       school.mobile && contacts.some((contact) => contact.do_not_contact && indianMobile(contact.phone) === school.mobile);
     return {
+      ...sales, last_outcome:last ? last.visit_outcome || 'VISITED' : null, last_visited_at:last?.checkout_at,
       ...safe, mobile: suppressMobile ? null : safe.mobile,
       contacts: contacts.map((contact) => ({ ...contact, do_not_contact: contact.do_not_contact || blocked.has(indianMobile(contact.phone)) })),
       visits, events, followups,demos,
@@ -187,7 +194,11 @@ async function getSchool(sql, scope, accountId) {
   });
 }
 
-async function today(sql, scope) {
+async function today(sql, scope, query = {}) {
+  const kind = note(query.kind, 24);
+  required(!kind || ['OVERDUE','APPOINTMENT','FIRST_CONTACT'].includes(kind), 'Choose a queue');
+  const offset = decimal(query.offset ?? 0, 'offset', 0, 1000000);
+  required(Number.isInteger(offset), 'Use a whole offset');
   const date = kolkataDate();
   const [result] = await sql`
     WITH owned AS (
@@ -195,24 +206,24 @@ async function today(sql, scope) {
       FROM crm_territory_schools t JOIN crm_accounts a ON a.id=t.account_id
       WHERE a.archived_at IS NULL AND (${scope.manager} OR a.owner_founder_id=${scope.ownerId})
     ), queue AS (
-      SELECT 'OVERDUE' AS kind, 1 AS rank, s.*, f.id, f.due_at AS at, f.action AS detail
+      SELECT 'OVERDUE' AS kind, 1 AS rank, s.*, f.id, f.due_at AS at, f.action AS detail, f.lead_id, f.crm_task_id
       FROM sales_followups f JOIN owned s ON s.account_id=f.account_id
       WHERE f.status IN ('OPEN','BREACHED') AND f.due_at<now() AND (${scope.manager} OR f.executive_id=${scope.executiveId})
       UNION ALL
       SELECT 'APPOINTMENT', 2, s.*, v.id,
         CASE WHEN v.territory_confirmed_at IS NULL THEN v.revisit_reminder_at ELSE v.appointment_at END,
-        CASE WHEN v.territory_confirmed_at IS NULL THEN 'Planned revisit' END
+        CASE WHEN v.territory_confirmed_at IS NULL THEN 'Planned revisit' END, NULL::uuid, NULL::uuid
       FROM sales_visits v JOIN owned s ON s.account_id=v.school_account_id
       JOIN sales_field_days day ON day.id=v.field_day_id
       WHERE v.status='PLANNED' AND ((v.territory_confirmed_at IS NOT NULL AND v.appointment_at>=now())
         OR (v.revisit_reminder_at IS NOT NULL AND day.date>=${date}::date))
         AND (${scope.manager} OR v.executive_id=${scope.executiveId})
       UNION ALL
-      SELECT 'APPOINTMENT', 2, s.*, d.id,d.starts_at,'SchoolIMS demo' FROM crm_demos d
+      SELECT 'APPOINTMENT', 2, s.*, d.id,d.starts_at,'SchoolIMS demo',d.enquiry_id,NULL::uuid FROM crm_demos d
       JOIN owned s ON s.account_id=d.account_id WHERE d.status='SCHEDULED' AND d.starts_at>=now()
         AND (${scope.manager} OR d.host_founder_id=${scope.ownerId})
       UNION ALL
-      SELECT 'FIRST_CONTACT', 3, s.*, NULL::uuid, NULL::timestamptz, NULL::text FROM owned s
+      SELECT 'FIRST_CONTACT', 3, s.*, NULL::uuid, NULL::timestamptz, NULL::text, NULL::uuid, NULL::uuid FROM owned s
       WHERE s.priority='A' AND NOT EXISTS (
         SELECT 1 FROM crm_territory_events e WHERE e.account_id=s.account_id AND e.kind='OUTREACH_RESULT'
           AND e.details->>'result' IN ('SENT_MANUALLY','REPLIED','NO_REPLY','OPTED_OUT','WRONG_NUMBER')
@@ -237,7 +248,8 @@ async function today(sql, scope) {
         'appointments',count(*) FILTER(WHERE kind='APPOINTMENT')::int,
         'first_contacts',count(*) FILTER(WHERE kind='FIRST_CONTACT')::int) FROM queue) AS workload,
       COALESCE((SELECT jsonb_agg(to_jsonb(q) ORDER BY rank,at NULLS LAST,score DESC NULLS LAST,account_id,id)
-        FROM (SELECT * FROM queue ORDER BY rank,at NULLS LAST,score DESC NULLS LAST,account_id,id LIMIT 60) q),'[]') AS rows,
+        FROM (SELECT * FROM queue WHERE (${kind}::text IS NULL OR kind=${kind})
+          ORDER BY rank,at NULLS LAST,score DESC NULLS LAST,account_id,id LIMIT 60 OFFSET ${offset}) q),'[]') AS rows,
       COALESCE((SELECT jsonb_agg(jsonb_build_object('rep',r.source_label,'won',COALESCE(w.won,0))
         ORDER BY COALESCE(w.won,0) DESC,r.source_label) FROM crm_territory_reps r
         LEFT JOIN monthly_wins w ON w.assigned_to=r.owner_id),'[]'::jsonb) AS conversions,
@@ -316,6 +328,23 @@ async function schoolEvent(sql, scope, accountId, body) {
       await tx`UPDATE crm_territory_schools SET pin_state='UNVERIFIED' WHERE account_id=${accountId}`;
       await tx`UPDATE school_sales_profiles SET lat=NULL,lng=NULL,updated_at=now() WHERE account_id=${accountId}`;
       await invalidateRoutes(tx, accountId);
+    }
+    if ((!scope.manager || scope.actor.platform) && kind === 'OUTREACH_RESULT' && !['WRONG_NUMBER','OPTED_OUT'].includes(body.result)) {
+      const leads = await tx`SELECT id,row_version FROM enquiries e WHERE account_id=${accountId}
+        AND assigned_to=${school.owner_founder_id} AND outcome='OPEN' AND crm_school_sales_class(e)='SCHOOL' LIMIT 2 FOR UPDATE`;
+      required(!body.next_step || leads.length === 1, 'The opportunity changed. Refresh the school before saving.');
+      if (leads.length === 1) {
+        const [lead] = leads;
+        const work = { kind:'owner', founderId:school.owner_founder_id, actor:scope.actor, canWrite:true };
+        const inbound = body.result === 'REPLIED';
+        await require('./salesCrm').logActivity({begin:(fn)=>fn(tx)},work,lead.id,{
+          expected_version:lead.row_version, activity_type:'CUSTOMER_MESSAGE',
+          contact_outcome:inbound ? 'RECEIVED' : body.result === 'NO_REPLY' ? 'NO_ANSWER' : 'SENT',
+          direction:inbound ? 'INBOUND' : 'OUTBOUND', summary:details.notes || 'WhatsApp · ' + body.result,
+        });
+        if (body.next_step) await require('./salesProgress').confirmStep(tx,work,lead.id,body.next_step);
+        if (inbound) await require('./salesProgress').advance(tx,work,lead.id);
+      }
     }
     return writeEvent(tx, scope, accountId, kind, details, key);
   });
@@ -464,7 +493,7 @@ async function logVisit(sql, scope, accountId, body) {
     const loggedOutcome = CRMOutcome || 'VISITED';
     const leadId = await require('./visitPipeline').linkVisit(tx, scope.actor, {
       ...visit, lead_id:lead?.id, school_account_id:accountId, visit_form:form?.form, notes:visitNotes,
-    }, performedAt, school.owner_founder_id, form?.form.next_visit_date ? form.form.next_visit_date+'T08:00:00+05:30' : null);
+    }, performedAt, school.owner_founder_id, form?.form.next_visit_date ? form.form.next_visit_date+'T08:00:00+05:30' : null, scope.manager && !scope.actor.platform ? undefined : body.visit_form?.next_step);
     if (form) await scheduleSchoolRevisit(tx, { ...visit, executive_id: executiveId, school_account_id: accountId,
       lead_id: leadId, contact_name: met, priority }, form.form.next_visit_date, scope.actor, true);
     await writeEvent(tx, scope, accountId, 'VISIT_LOGGED', {
@@ -538,8 +567,10 @@ async function bookDemo(sql, scope, accountId, body) {
     if (prior) throw new CrmError(409,'Retry key belongs to another action','RETRY_KEY_CONFLICT');
     const [existing] = await tx`SELECT id FROM crm_demos WHERE account_id=${accountId} AND status='SCHEDULED' AND starts_at=${starts}`;
     if (existing) return { demo_id:existing.id,starts_at:starts };
-    let [lead] = await tx`SELECT id,row_version FROM enquiries WHERE account_id=${accountId} AND assigned_to=${school.owner_founder_id}
-      AND outcome='OPEN' ORDER BY created_at LIMIT 1`;
+    const candidates = await tx`SELECT id,row_version FROM enquiries e WHERE account_id=${accountId} AND assigned_to=${school.owner_founder_id}
+      AND outcome='OPEN' AND crm_school_sales_class(e)='SCHOOL' LIMIT 2 FOR UPDATE`;
+    required(candidates.length < 2, 'Choose the opportunity in Deal pipeline to book this demo');
+    let [lead] = candidates;
     if (!lead) {
       const [contact] = await tx`SELECT phone,email FROM crm_contacts WHERE account_id=${accountId} AND archived_at IS NULL
         AND NOT do_not_contact AND (phone IS NOT NULL OR email IS NOT NULL) ORDER BY is_primary DESC,created_at LIMIT 1`;
@@ -556,6 +587,11 @@ async function bookDemo(sql, scope, accountId, body) {
       kind:'owner',founderId:school.owner_founder_id,canWrite:true,actor:scope.actor,
     },lead.id,{expected_version:lead.row_version,starts_at:starts,ends_at:ends,timezone:'Asia/Kolkata',
       host_founder_id:school.owner_founder_id,agenda});
+    const work = { kind:'owner', founderId:school.owner_founder_id, canWrite:true, actor:scope.actor };
+    if (!scope.manager || scope.actor.platform) {
+      if (body.next_step) await require('./salesProgress').confirmStep(tx,work,lead.id,body.next_step);
+      await require('./salesProgress').advance(tx,work,lead.id);
+    }
     const detail={demo_id:demo.id,starts_at:starts,ends_at:ends,agenda};
     await writeEvent(tx,scope,accountId,'DEMO_BOOKED',detail,key);
     return detail;

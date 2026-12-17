@@ -1,4 +1,4 @@
-const { check, denied, missing } = require('./salesAccess');
+const { check, denied, missing, mayDecide } = require('./salesAccess');
 const { dateOnly, today } = require('./salesQuotes');
 const sales = require('./salesCrm');
 const { startOnboarding, retryOnboarding } = require('./onboarding');
@@ -50,7 +50,7 @@ async function submit(tx, access, lead, body, inspect) {
 }
 
 async function decide(tx, access, scope, lead, body, inspect) {
-  if (!access.canReview) throw denied();
+  if (!access.canReview && (!access.manager || body.action !== 'review')) throw denied();
   const [review] =
     await tx`SELECT * FROM crm_sales_reviews WHERE id=${body.review_id} AND enquiry_id=${lead.id} FOR UPDATE`;
   if (!review) throw missing();
@@ -66,6 +66,7 @@ async function decide(tx, access, scope, lead, body, inspect) {
     await tx`UPDATE crm_sales_reviews SET status='PROVISIONING',updated_at=now(),failure_reason=NULL WHERE id=${review.id}`;
     return review.id;
   }
+  if (!mayDecide(access, lead, review)) throw denied();
   check(review.status === 'SUBMITTED' && lead.outcome === 'OPEN', 'Review already handled', 'REVIEW_CLOSED', 409);
   const approve = body.decision === 'APPROVED';
   let status = body.decision;

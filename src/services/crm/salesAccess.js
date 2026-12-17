@@ -108,4 +108,18 @@ async function getScopedLead(tx, access, id, lock = false) {
   return { lead, scope };
 }
 
-module.exports = { check, missing, denied, bindReps, salesAccess, visible, getScopedLead };
+// The directory query includes the manager. Only active direct reports may
+// delegate an unsuccessful outcome, and it must still be their own deal.
+function delegatedReports(access) {
+  return access.manager ? access.team.filter((r) =>
+    r.id !== access.actor.id && ['SALES_EXECUTIVE', 'TERRITORY_SUPER_ADMIN'].includes(r.role)
+  ) : [];
+}
+
+function mayDecide(access, lead, review) {
+  if (!access.canWrite || review.status !== 'SUBMITTED' || review.submitted_by === access.actor.id) return false;
+  return access.canReview || (['LOST', 'DISQUALIFIED'].includes(review.outcome) &&
+    delegatedReports(access).some((r) => r.id === review.submitted_by && r.owner_id === lead.assigned_to));
+}
+
+module.exports = { delegatedReports, mayDecide, check, missing, denied, bindReps, salesAccess, visible, getScopedLead };

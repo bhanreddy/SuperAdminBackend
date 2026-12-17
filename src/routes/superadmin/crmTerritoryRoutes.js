@@ -58,7 +58,7 @@ function receive(middleware, manage = false) {
   };
 }
 
-router.get('/today', guard((req,s) => territory.today(crmSql,s)));
+router.get('/today', guard((req,s) => territory.today(crmSql,s,req.query)));
 router.get('/schools', guard((req,s) => territory.listSchools(crmSql,s,req.query)));
 router.get('/schools/mandals', guard((req,s) => territory.listSchoolMandals(crmSql,s)));
 router.get('/schools/:id', guard((req,s) => territory.getSchool(crmSql,s,req.params.id)));

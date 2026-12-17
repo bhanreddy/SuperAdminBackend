@@ -1,8 +1,29 @@
-const { insertTask, saveLead, applyStageMove, finishDemo } = require('./salesCrm');
+const { insertTask, saveLead, finishDemo } = require('./salesCrm');
 const { maybeEnquiry } = require('./prospects');
 const { check } = require('./salesAccess');
 
-async function linkVisit(tx, actor, visit, at, ownerId, revisitAt) {
+// Mirror the ownership and ambiguity checks used when the visit is saved.
+// Only advertise a new opportunity for a contactable school with no enquiry.
+async function visitOpportunity(tx, accountId, owner, leadId = null) {
+  if (!owner || (!accountId && !leadId)) return {};
+  const matches = await tx`SELECT e.id,t.id AS task_id,t.title,t.due_at
+    FROM enquiries e LEFT JOIN crm_tasks t ON t.id=e.next_action_task_id AND t.status IN ('OPEN','IN_PROGRESS')
+    WHERE e.assigned_to=${owner} AND e.outcome='OPEN' AND crm_school_sales_class(e)='SCHOOL'
+      AND (${accountId}::uuid IS NULL OR e.account_id=${accountId})
+      AND CASE WHEN ${leadId}::uuid IS NULL THEN e.account_id=${accountId} ELSE e.id=${leadId} END LIMIT 2`;
+  if (matches.length || leadId) return {
+    opportunity: matches.length === 1 ? matches[0] : null, multiple_deals: matches.length > 1,
+  };
+  const [prospect] = await tx`SELECT 1 FROM crm_accounts a WHERE a.id=${accountId}
+    AND a.owner_founder_id=${owner} AND a.account_type='PROSPECT' AND a.vertical='SCHOOL'
+    AND NOT EXISTS (SELECT 1 FROM enquiries WHERE account_id=a.id)
+    AND (a.phone IS NOT NULL OR a.email IS NOT NULL OR EXISTS (SELECT 1 FROM crm_contacts c
+      WHERE c.account_id=a.id AND c.archived_at IS NULL AND NOT c.do_not_contact
+      AND (c.phone IS NOT NULL OR c.email IS NOT NULL)))`;
+  return { visit_creates_deal: !!prospect };
+}
+
+async function linkVisit(tx, actor, visit, at, ownerId, revisitAt, nextStep) {
   const accountId = visit.school_account_id || null;
   const [account] = accountId ? await tx`SELECT * FROM crm_accounts WHERE id=${accountId} FOR UPDATE` : [];
   const owner = ownerId || account?.owner_founder_id;
@@ -40,7 +61,7 @@ async function linkVisit(tx, actor, visit, at, ownerId, revisitAt) {
     if (enquiry) [lead] = await tx`SELECT * FROM enquiries WHERE id=${enquiry.id} FOR UPDATE`;
   }
   check(
-    !visit.lead_id || lead,
+    (!visit.lead_id && !nextStep) || lead,
     'This opportunity changed owner or closed. Refresh before saving the visit.',
     'VISIT_LEAD_CHANGED',
     409
@@ -108,21 +129,9 @@ async function linkVisit(tx, actor, visit, at, ownerId, revisitAt) {
     });
     lead = finished.lead;
   }
-  // A proposal request is not an issued proposal. Never infer a win, qualification or pilot.
-  const stage =
-    met && lead.pipeline_stage_code === 'NEW'
-      ? 'CONTACTED'
-      : lead.pipeline_stage_code === 'QUALIFIED' && (session || visit.visit_outcome === 'DEMO_COMPLETED')
-      ? 'DEMO'
-      : null;
-  if (
-    stage &&
-    (
-      await tx`SELECT 1 FROM crm_stage_edges WHERE from_code=${lead.pipeline_stage_code}
-      AND to_code=${stage} AND archived_at IS NULL AND NOT requires_reason`
-    ).length
-  )
-    await applyStageMove(tx, scope, lead, stage);
+  const { advance, confirmStep } = require('./salesProgress');
+  if (!follow && !revisitAt && nextStep) await confirmStep(tx, scope, lead.id, nextStep);
+  await advance(tx, scope, lead.id);
   return lead.id;
 }
-module.exports = { linkVisit };
+module.exports = { linkVisit, visitOpportunity };
