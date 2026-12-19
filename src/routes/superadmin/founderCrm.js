@@ -6,6 +6,8 @@ const { schoolSupabaseAdmin } = require('../../config/supabase');
 const { sendResponse } = require('../../utils/apiResponse');
 const { verifySuperAdminMiddleware } = require('../../middleware/verifySuperAdmin');
 const { requireCrmWrite, requireFinanceApproval, requireOrgSettings } = require('../../middleware/crmAccess');
+const { collectionRoutes } = require('./collectionRoutes');
+const { resolveBillingClient } = require('../../utils/billingRoster');
 const { imageKind } = require('../../utils/uploadBytes');
 const { resolveCrmScope } = require('../../services/crm/accessPolicy');
 const { sendCrmError } = require('../../services/crm/errors');
@@ -247,65 +249,7 @@ router.get('/expenses/:id/receipt-url', async (req, res) => {
 // COLLECTIONS
 // ==========================================
 
-router.get('/collections', async (req, res) => {
-  try {
-    const { period, status, business_unit_id, page = '0', pageSize = '50' } = req.query;
-    const pg = parseInt(page) || 0;
-    const ps = parseInt(pageSize) || 50;
-    const offset = pg * ps;
-
-    const now = new Date();
-    const y = now.getFullYear();
-    const m = now.getMonth() + 1;
-
-    let statusFilter = sql``;
-    if (status && status !== 'ALL') {
-      statusFilter = sql`AND c.status = ${status}`;
-    }
-
-    let unitFilter = sql``;
-    if (business_unit_id && business_unit_id !== 'ALL') {
-      unitFilter = sql`AND c.business_unit_id = ${business_unit_id}`;
-    }
-
-    let periodFilter = sql``;
-    if (period === 'THIS_MONTH') {
-      periodFilter = sql`AND c.year = ${y} AND c.month = ${m}`;
-    } else if (period === 'LAST_MONTH') {
-      const lm = m === 1 ? 12 : m - 1;
-      const ly = m === 1 ? y - 1 : y;
-      periodFilter = sql`AND c.year = ${ly} AND c.month = ${lm}`;
-    } else if (period === 'THIS_YEAR') {
-      periodFilter = sql`AND c.year = ${y}`;
-    }
-
-    const rows = await sql`
-      SELECT c.*, bu.name AS business_unit_name, bu.code AS business_unit_code
-      FROM collections c
-      LEFT JOIN business_units bu ON c.business_unit_id = bu.id
-      WHERE TRUE ${statusFilter} ${periodFilter} ${unitFilter}
-      ORDER BY c.created_at DESC
-      LIMIT ${ps} OFFSET ${offset}
-    `;
-
-    const [countResult] = await sql`
-      SELECT COUNT(*) AS total FROM collections c
-      WHERE TRUE ${statusFilter} ${periodFilter} ${unitFilter}
-    `;
-
-    const shaped = rows.map((r) => ({
-      ...r,
-      business_units: r.business_unit_name
-        ? { name: r.business_unit_name, code: r.business_unit_code }
-        : null,
-    }));
-
-    return sendResponse(res, 200, { rows: shaped, total: parseInt(countResult.total) || 0 });
-  } catch (err) {
-    console.error('Error listing collections:', err);
-    return res.status(500).json({ error: 'Failed to list collections' });
-  }
-});
+router.use('/collections', collectionRoutes(sql, resolveBillingClient));
 
 // Financial totals use the Nexsyrus Books ledger. Business unit selection
 // controls the operational collection breakdown, while ledger totals stay platform-wide.
@@ -349,63 +293,6 @@ router.get('/financial-summary', async (req, res) => {
   } catch (err) {
     console.error('Error fetching financial summary:', err);
     return res.status(500).json({ error: 'Failed to fetch financial summary' });
-  }
-});
-
-router.post('/collections', requireCrmWrite, async (req, res) => {
-  try {
-    const { business_unit_id, amount, month, year, payment_mode, notes } =
-      req.body;
-    if (!business_unit_id || !amount || !month || !year || !payment_mode) {
-      return res
-        .status(400)
-        .json({ error: 'business_unit_id, amount, month, year, and payment_mode are required' });
-    }
-
-    const [row] = await sql`
-      INSERT INTO collections (business_unit_id, amount, month, year, payment_mode, status, created_by_founder_id, notes)
-      VALUES (${business_unit_id}, ${amount}, ${month}, ${year}, ${payment_mode}, 'PENDING', ${req.superAdmin.founderId || null}, ${notes || null})
-      RETURNING *
-    `;
-
-    const [bu] = await sql`SELECT name, code FROM business_units WHERE id = ${business_unit_id}`;
-    row.business_units = bu || null;
-
-    return sendResponse(res, 201, row);
-  } catch (err) {
-    console.error('Error creating collection:', err);
-    return res.status(500).json({ error: 'Failed to create collection' });
-  }
-});
-
-router.post('/collections/:id/approve', requireFinanceApproval, async (req, res) => {
-  try {
-    const { id } = req.params;
-    await sql`
-      UPDATE collections
-      SET status = 'APPROVED', approved_by_founder_id = ${req.superAdmin.founderId || null}, rejection_reason = NULL
-      WHERE id = ${id}
-    `;
-    return sendResponse(res, 200, { success: true });
-  } catch (err) {
-    console.error('Error approving collection:', err);
-    return res.status(500).json({ error: 'Failed to approve collection' });
-  }
-});
-
-router.post('/collections/:id/reject', requireFinanceApproval, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { reason } = req.body;
-    await sql`
-      UPDATE collections
-      SET status = 'REJECTED', approved_by_founder_id = ${req.superAdmin.founderId || null}, rejection_reason = ${reason || null}
-      WHERE id = ${id}
-    `;
-    return sendResponse(res, 200, { success: true });
-  } catch (err) {
-    console.error('Error rejecting collection:', err);
-    return res.status(500).json({ error: 'Failed to reject collection' });
   }
 });
 

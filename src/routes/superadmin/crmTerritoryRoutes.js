@@ -60,7 +60,8 @@ function receive(middleware, manage = false) {
 
 router.get('/today', guard((req,s) => territory.today(crmSql,s,req.query)));
 router.get('/schools', guard((req,s) => territory.listSchools(crmSql,s,req.query)));
-router.get('/schools/mandals', guard((req,s) => territory.listSchoolMandals(crmSql,s)));
+router.get('/schools/districts', guard((req,s) => territory.listSchoolDistricts(crmSql,s)));
+router.get('/schools/mandals', guard((req,s) => territory.listSchoolMandals(crmSql,s,req.query)));
 router.get('/schools/:id', guard((req,s) => territory.getSchool(crmSql,s,req.params.id)));
 router.post('/schools/:id/events', guard((req,s) => territory.schoolEvent(crmSql,s,req.params.id,req.body || {})));
 router.put('/schools/:id/pin', guard((req,s) => territory.setPin(crmSql,s,req.params.id,req.body || {})));

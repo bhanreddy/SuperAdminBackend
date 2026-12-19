@@ -8,20 +8,22 @@ const { schoolSupabaseAdmin: localSupabase } = require('../config/supabase');
  *
  * @param cluster_id - ID of the target cluster
  * @param vertical - 'school' | 'medical'
+ * @param {AbortSignal} [signal] - optional registry lookup deadline
  * @returns Supabase client connected to the correct cluster DB
  */
-async function getClusterServiceClient(cluster_id, vertical) {
+async function getClusterServiceClient(cluster_id, vertical, signal) {
   // Fetch cluster credentials from Cluster A's DB (master registry)
   // using the LOCAL Supabase client (Cluster A's service role)
-  const { data: cluster, error } = await localSupabase
+  const query = localSupabase
     .from('clusters')
     .select(
       vertical === 'school'
         ? 'school_supabase_url, school_service_role_key'
         : 'medical_supabase_url, medical_service_role_key'
     )
-    .eq('cluster_id', cluster_id)
-    .single();
+    .eq('cluster_id', cluster_id);
+  if (signal) query.abortSignal(signal);
+  const { data: cluster, error } = await query.single();
 
   if (error || !cluster) {
     throw new Error(`Cluster not found: ${cluster_id}`);

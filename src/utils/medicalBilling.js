@@ -1,4 +1,5 @@
 const { getClusterServiceClient } = require('./clusterClient');
+const { billingPages } = require('./billingPages');
 const { BillingError } = require('./billingDocument');
 
 function missingMedicalProfileTable(error) {
@@ -14,41 +15,42 @@ function medicalFeePaise(fee) {
   return amount;
 }
 
-async function discoverMedicalBillingClients(clusterId) {
-  const client = await getClusterServiceClient(clusterId, 'medical');
-  const [profiles, clinics, owners] = await Promise.all([
-    client.from('medical_profile').select(
-      'id,medical_name,owner_name,address_line_1,address_line_2,city,state,pincode,subscription_status,onboarding_status,created_at'
-    ),
-    client.from('clinics').select('id,name,address,is_active,created_at').is('deleted_at', null),
-    client.from('users').select('id,clinic_id,full_name').eq('role', 'OWNER')
-      .eq('is_active', true).is('deleted_at', null).not('clinic_id', 'is', null).order('id'),
+async function discoverMedicalBillingClients(clusterId, signal) {
+  const client = await getClusterServiceClient(clusterId, 'medical', signal);
+  const [profiles, clinics, owners] = await Promise.allSettled([
+    billingPages(opts => client.from('medical_profile').select(
+      'id,medical_name,owner_name,address_line_1,address_line_2,city,state,pincode,subscription_status,onboarding_status,created_at', opts
+    ), 'id', signal),
+    billingPages(opts => client.from('clinics').select('id,name,address,is_active,created_at', opts)
+      .is('deleted_at', null), 'id', signal),
+    billingPages(opts => client.from('users').select('id,clinic_id,full_name', opts).eq('role', 'OWNER')
+      .eq('is_active', true).is('deleted_at', null).not('clinic_id', 'is', null), 'id', signal),
   ]);
-  if (profiles.error && !missingMedicalProfileTable(profiles.error)) throw profiles.error;
-  if (clinics.error) throw clinics.error;
-  if (owners.error) throw owners.error;
-
-  const shops = profiles.data || [];
+  const shops = profiles.value || [];
   const profilesById = new Set(shops.map(shop => shop.id));
-  const representedClinicIds = new Set(owners.data.filter(owner => profilesById.has(owner.id))
+  const representedClinicIds = new Set((owners.value || []).filter(owner => profilesById.has(owner.id))
     .map(owner => owner.clinic_id));
-  const ownerByClinic = new Map(owners.data.map(owner => [owner.clinic_id, owner]));
-
-  return [
+  const ownerByClinic = new Map((owners.value || []).map(owner => [owner.clinic_id, owner]));
+  // Without the owner mapping we cannot safely merge two sets of identities.
+  const standalone = shops.length && !owners.value ? [] : (clinics.value || []);
+  const clients = [
     ...shops.map(shop => ({
       id: String(shop.id), kind: 'medical', cluster_id: clusterId,
-      name: shop.medical_name, code: shop.owner_name || null,
+      name: shop.medical_name || 'Medical shop ' + shop.id, code: shop.owner_name || null,
       address: [shop.address_line_1, shop.address_line_2, shop.city, shop.state, shop.pincode].filter(Boolean).join(', ') || null,
       is_active: !['cancelled', 'expired'].includes(shop.subscription_status)
         && shop.onboarding_status !== 'suspended',
       created_at: shop.created_at,
     })),
-    ...clinics.data.filter(clinic => ownerByClinic.has(clinic.id) && !representedClinicIds.has(clinic.id)).map(clinic => ({
+    ...standalone.filter(clinic => !representedClinicIds.has(clinic.id) && !profilesById.has(clinic.id)).map(clinic => ({
       id: String(clinic.id), kind: 'medical', cluster_id: clusterId,
-      name: clinic.name, code: ownerByClinic.get(clinic.id).full_name || null,
+      name: clinic.name || 'Medical shop ' + clinic.id, code: ownerByClinic.get(clinic.id)?.full_name || null,
       address: clinic.address, is_active: clinic.is_active, created_at: clinic.created_at,
     })),
   ];
+  const partial = (profiles.status === 'rejected' && !missingMedicalProfileTable(profiles.reason))
+    || clinics.status === 'rejected' || owners.status === 'rejected';
+  return { clients, partial };
 }
 
 async function syncMedicalMonthlyFee(clusterId, clientId, feePaise) {

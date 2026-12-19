@@ -16,9 +16,9 @@ const express = require('express');
 const sql = require('../../config/db');
 const { sendResponse, sendError } = require('../../utils/apiResponse');
 const { verifySuperAdminMiddleware } = require('../../middleware/verifySuperAdmin');
-const { schoolSupabaseAdmin } = require('../../config/supabase');
 const { getClusterServiceClient } = require('../../utils/clusterClient');
-const { discoverMedicalBillingClients, medicalFeePaise, syncMedicalMonthlyFee } = require('../../utils/medicalBilling');
+const { discoverBillingClients } = require('../../utils/billingRoster');
+const { medicalFeePaise, syncMedicalMonthlyFee } = require('../../utils/medicalBilling');
 const {
   BillingError,
   computeFinancialYear,
@@ -99,45 +99,10 @@ async function syncSchoolReceiptCancellation(document) {
   return true;
 }
 
-async function discoverBillingClients() {
-  const { data: clusters, error } = await schoolSupabaseAdmin
-    .from('clusters').select('cluster_id').eq('status', 'active');
-  if (error) throw error;
-  const timeout = (promise, label) => Promise.race([
-    promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timed out`)), 2500)),
-  ]);
-  const results = await Promise.allSettled((clusters || []).flatMap(({ cluster_id }) => [
-    (async () => {
-      const client = await getClusterServiceClient(cluster_id, 'school');
-      const { data, error: schoolError } = await client
-        .from('schools').select('id,name,code,address,is_active,created_at');
-      if (schoolError) throw schoolError;
-      const { data: subscriptions, error: subscriptionError } = await client
-        .from('saas_subscriptions').select('*');
-      if (subscriptionError && subscriptionError.code !== '42P01') {
-        console.warn(`[billing] cluster ${cluster_id} subscription read failed:`, subscriptionError.message);
-      }
-      const subscriptionBySchool = new Map(
-        (subscriptions || []).map((subscription) => [String(subscription.school_id), subscription])
-      );
-      return (data || []).map((school) => ({
-        id: String(school.id), kind: 'school', cluster_id,
-        name: school.name, code: school.code, address: school.address,
-        is_active: school.is_active, created_at: school.created_at,
-        runtime_subscription: subscriptionBySchool.get(String(school.id)) || null,
-      }));
-    })(),
-    discoverMedicalBillingClients(cluster_id),
-  ].map((promise, index) => timeout(promise, index % 2 === 0 ? 'School cluster' : 'Medical cluster'))));
-  const clients = results.flatMap((result) => result.status === 'fulfilled' ? result.value : []);
-  return { clients, cluster_unreachable: results.some((result) => result.status === 'rejected') };
-}
-
 // Live tenant roster plus founder-owned subscription settings.
 router.get('/clients', async (_req, res) => {
   try {
-    const { clients: discovered, cluster_unreachable } = await discoverBillingClients();
+    const { clients: discovered, cluster_unreachable, subscriptions_unavailable } = await discoverBillingClients();
     const settings = await sql`SELECT * FROM billing_clients`;
     const byKey = new Map(settings.map((row) => [`${row.client_kind}:${row.client_cluster_id}:${row.client_external_id}`, row]));
     const clients = discovered.map((client) => {
@@ -170,7 +135,7 @@ router.get('/clients', async (_req, res) => {
         subscription_updated_at: setting?.updated_at ?? null,
       };
     }).sort((a, b) => String(a.name).localeCompare(String(b.name)));
-    return sendResponse(res, 200, { data: clients, cluster_unreachable });
+    return sendResponse(res, 200, { data: clients, cluster_unreachable, subscriptions_unavailable });
   } catch (err) {
     return failBilling(res, err, 'GET /clients');
   }

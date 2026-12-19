@@ -70,10 +70,11 @@ function syntheticSource() {
   const schools=labels.map((rep,index)=>{
     const name=`Field School ${index}`;
     const mandal=['Maddur','Kosgi','Damaragidda'][index];
+    const district = index === 1 ? 'Vikarabad' : 'Narayanpet';
     const mobile=index===0?'+919876543210':null;
-    const normalized={ ...normalizeSchool({name,country:'IN',state:'Telangana',district:'Narayanpet',mandal,
+    const normalized={ ...normalizeSchool({name,country:'IN',state:'Telangana',district,mandal,
       udise:`3625000000${index}`,phone:mobile }),contacts:[] };
-    return {source_id:`NS-3625000000${index}`,rep,name,district:'Narayanpet',mandal,locality:'Maddur',
+    return {source_id:`NS-3625000000${index}`,rep,name,district,mandal,locality:'Maddur',
       cluster:'Maddur–Kosgi',priority:index===0?'A':'B',score:90-index,mobile,data:{},normalized};
   });
   return {schools,coverage:[],schedule:schools.map((row)=>({source_label:row.rep,week:1,weekday:0,hub:'Maddur',
@@ -160,6 +161,28 @@ test('territory import, private HTTP access, visit replay, route release and ass
   assert.equal(mandals.status,200);
   assert.deepEqual(new Set(mandals.body.map((mandal)=>mandal.toLowerCase())),
     new Set(source.schools.filter((school)=>school.rep==='Arun').map((school)=>school.mandal.trim().toLowerCase()).filter(Boolean)));
+  const districts = await request('Arun','/territory/schools/districts');
+  assert.equal(districts.status, 200);
+  if (!ROOT) {
+    assert.deepEqual(districts.body, ['Narayanpet']);
+    assert.deepEqual((await request('operator','/territory/schools/districts')).body, ['Narayanpet','Vikarabad']);
+    assert.deepEqual((await request('operator','/territory/schools/mandals?district=vikarabad')).body, ['Kosgi']);
+    assert.deepEqual((await request('Arun','/territory/schools/mandals?district=vikarabad')).body, []);
+  }
+  const district = arun.district.trim().toLowerCase();
+  const assigned = source.schools.filter((school) => school.rep === 'Arun');
+  assert.deepEqual(districts.body.map((name) => name.toLowerCase()),
+    [...new Set(assigned.map((s) => s.district.trim().toLowerCase()).filter(Boolean))].sort());
+  const districtQuery = 'district=' + encodeURIComponent(' ' + district + ' ');
+  const scoped = await request('Arun','/territory/schools/mandals?' + districtQuery);
+  assert.deepEqual(new Set(scoped.body.map((name) => name.toLowerCase())),
+    new Set(assigned.filter((s) => s.district.trim().toLowerCase() === district)
+      .map((s) => s.mandal.trim().toLowerCase()).filter(Boolean)));
+  assert.deepEqual((await request('Arun','/territory/schools/mandals?district=MissingDistrict')).body, []);
+  const filtered = await request('Arun', '/territory/schools?' + districtQuery + '&mandal=' + encodeURIComponent(arun.mandal));
+  assert.ok(filtered.body.rows.some((row) => row.account_id === arun.account_id));
+  assert.ok(filtered.body.rows.every((row) => row.district.trim().toLowerCase() === district));
+  assert.deepEqual((await request('Arun','/territory/schools?district=MissingDistrict')).body.rows, []);
   const directoryPage=await request('operator','/territory/schools?limit=1');
   const arunMandal=await request('Arun',`/territory/schools?limit=1&mandal=${encodeURIComponent(arun.mandal.toLowerCase())}`);
   assert.equal(arunMandal.status,200);
@@ -229,6 +252,10 @@ test('territory import, private HTTP access, visit replay, route release and ass
   assert.equal(beforeTransfer.body.followups.length,1);
 
   const { kolkataDate }=require('../../src/services/crm/fieldVisits');
+  const currentDay = (await request('Arun','/territory/today')).body.next_field_day;
+  assert.equal(currentDay.date, kolkataDate());
+  assert.equal(currentDay.status,'ACTIVE');
+  assert.equal(currentDay.stops,1);
   const monday=new Date(`${kolkataDate(1)}T00:00:00Z`);
   monday.setUTCDate(monday.getUTCDate()+(8-monday.getUTCDay())%7);
   const start=monday.toISOString().slice(0,10);

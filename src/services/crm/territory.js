@@ -134,7 +134,7 @@ async function listSchools(sql, scope, query) {
       AND (${owner}::uuid IS NULL OR r.user_id=${owner})
       AND (${after}::text IS NULL OR t.source_id > ${after})
       AND (${q}::text IS NULL OR t.school_name ILIKE ${`%${q || ''}%`} OR t.source_id ILIKE ${`%${q || ''}%`})
-      AND (${district}::text IS NULL OR lower(t.district)=lower(${district}))
+      AND (${district}::text IS NULL OR lower(btrim(t.district))=lower(${district}))
       AND (${mandal}::text IS NULL OR lower(btrim(t.mandal))=lower(${mandal}))
       AND (${cluster}::text IS NULL OR lower(t.cluster)=lower(${cluster}))
       AND (${pin}::text IS NULL OR t.pin_state=${pin})
@@ -144,11 +144,23 @@ async function listSchools(sql, scope, query) {
   return { rows: rows.slice(0, limit), next: rows.length > limit ? rows[limit - 1].source_id : null };
 }
 
-async function listSchoolMandals(sql, scope) {
+async function listSchoolDistricts(sql, scope) {
+  const rows = await sql`
+    SELECT min(btrim(t.district)) AS district
+    FROM crm_territory_schools t JOIN crm_accounts a ON a.id=t.account_id
+    WHERE a.archived_at IS NULL AND (${scope.manager} OR a.owner_founder_id=${scope.ownerId})
+      AND btrim(t.district) <> ''
+    GROUP BY lower(btrim(t.district)) ORDER BY lower(btrim(t.district))`;
+  return rows.map(({ district }) => district);
+}
+
+async function listSchoolMandals(sql, scope, query = {}) {
+  const district = note(query.district, 120);
   const rows = await sql`
     SELECT min(btrim(t.mandal)) AS mandal
     FROM crm_territory_schools t JOIN crm_accounts a ON a.id=t.account_id
     WHERE a.archived_at IS NULL AND (${scope.manager} OR a.owner_founder_id=${scope.ownerId})
+      AND (${district}::text IS NULL OR lower(btrim(t.district))=lower(${district}))
       AND btrim(t.mandal) <> ''
     GROUP BY lower(btrim(t.mandal)) ORDER BY lower(btrim(t.mandal))`;
   return rows.map(({ mandal }) => mandal);
@@ -254,10 +266,15 @@ async function today(sql, scope, query = {}) {
         ORDER BY COALESCE(w.won,0) DESC,r.source_label) FROM crm_territory_reps r
         LEFT JOIN monthly_wins w ON w.assigned_to=r.owner_id),'[]'::jsonb) AS conversions,
       (SELECT jsonb_build_object('id',d.id,'date',d.date::text,'hub',d.territory_hub,
-        'stops',d.planned_count,'released',t.released_at IS NOT NULL)
+        'stops',route.stops,'status',d.status,'released',t.released_at IS NOT NULL)
         FROM sales_field_days d LEFT JOIN crm_territory_trips t ON t.field_day_id=d.id
-        WHERE d.territory_activity='FIELD' AND d.date>=${date}::date
-          AND d.status='PLANNED' AND d.executive_id=${scope.executiveId}
+        CROSS JOIN LATERAL (
+          SELECT count(*)::int AS stops FROM sales_visits v JOIN owned s ON s.account_id=v.school_account_id
+          WHERE v.field_day_id=d.id AND v.executive_id=d.executive_id AND v.status<>'SKIPPED'
+        ) route
+        WHERE d.territory_activity IS DISTINCT FROM 'OFFICE' AND d.date>=${date}::date
+          AND d.status IN ('PLANNED','ACTIVE') AND d.executive_id=${scope.executiveId}
+          AND (d.territory_activity='FIELD' OR route.stops>0)
         ORDER BY d.date LIMIT 1) AS next_field_day`;
   return { date, manager: scope.manager, budget_approver: scope.manager && scope.actor.platform, label: scope.label, target:20, ...result };
 }
@@ -652,5 +669,5 @@ async function transfer(sql, schoolSql, scope, accountId, body) {
 
 module.exports = {
   required, uuid, note, decimal, optionalDecimal, dateOnly, instant, clientKey, coords, httpsUrl,
-  territoryRep, territoryScope, managerOnly, schoolFor, listSchools, listSchoolMandals, getSchool, today, schoolEvent, setPin, logVisit, addContact, completeFollowup, bookDemo, transfer,
+  territoryRep, territoryScope, managerOnly, schoolFor, listSchools, listSchoolDistricts, listSchoolMandals, getSchool, today, schoolEvent, setPin, logVisit, addContact, completeFollowup, bookDemo, transfer,
 };
