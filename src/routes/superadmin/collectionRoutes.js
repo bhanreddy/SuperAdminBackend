@@ -31,7 +31,7 @@ function collectionRoutes(sql, resolveBillingClient) {
       const search = String(req.query.q || '').trim().toLowerCase();
       if (search) {
         where = sql`${where} AND strpos(lower(concat_ws(' ', c.client_name, c.client_code, c.client_cluster_id,
-          bu.name, bu.code, c.notes, c.payment_mode)), ${search}) > 0`;
+          bu.name, bu.code, c.notes, c.payment_mode, c.receipt_number)), ${search}) > 0`;
       }
       // Collections are filtered by the recorded billing period, in Indian time.
       const now = new Date(Date.now() + 330 * 60000);
@@ -39,11 +39,26 @@ function collectionRoutes(sql, resolveBillingClient) {
       if (period !== 'ALL') where = sql`${where} AND c.year = ${now.getUTCFullYear()}`;
       if (period === 'LAST_MONTH' || period === 'THIS_MONTH') where = sql`${where} AND c.month = ${now.getUTCMonth() + 1}`;
 
-      const source = sql`FROM collections c LEFT JOIN business_units bu ON c.business_unit_id = bu.id WHERE ${where}`;
+      // Issued receipts already record payments in Billing. Read them in place
+      // so they appear in history without creating another ledger entry.
+      const source = sql`FROM (
+        SELECT id, business_unit_id, amount, month, year, payment_mode, status, notes,
+          created_by_founder_id, approved_by_founder_id, rejection_reason, created_at,
+          client_kind, client_cluster_id, client_id, client_name, client_code, NULL::text AS receipt_number
+        FROM collections
+        UNION ALL
+        SELECT id, NULL, total_amount,
+          extract(month FROM issued_at AT TIME ZONE 'Asia/Kolkata')::int,
+          extract(year FROM issued_at AT TIME ZONE 'Asia/Kolkata')::int,
+          NULL, 'APPROVED', NULL, NULL, NULL, NULL, issued_at,
+          client_kind, client_cluster_id, client_id::text, client_legal_name, NULL, document_number
+        FROM billing_documents
+        WHERE document_type = 'receipt' AND status = 'issued' AND issued_at IS NOT NULL
+      ) c LEFT JOIN business_units bu ON c.business_unit_id = bu.id WHERE ${where}`;
       const filter = status === 'ALL' ? sql`` : sql`AND c.status = ${status}`;
       const rows = await sql`
         SELECT c.*, bu.name AS business_unit_name, bu.code AS business_unit_code
-        ${source} ${filter} ORDER BY c.created_at DESC, c.id DESC LIMIT ${pageSize} OFFSET ${page * pageSize}`;
+        ${source} ${filter} ORDER BY c.created_at DESC, c.id DESC, c.receipt_number LIMIT ${pageSize} OFFSET ${page * pageSize}`;
       // Status cards describe the whole filtered ledger, independent of the
       // visible page and which status card is selected.
       const groups = await sql`SELECT c.status, count(*)::int AS count, sum(c.amount) AS amount ${source} GROUP BY c.status`;

@@ -29,6 +29,8 @@ test.before(async () => {
       created_by_founder_id uuid, approved_by_founder_id uuid, rejection_reason text, created_at timestamptz default now());`);
   await sql`INSERT INTO business_units VALUES (${unit},'Legacy unit','UNIT')`;
   await sql`INSERT INTO collections (business_unit_id,amount,month,year,status) VALUES (${unit},4,4,2026,'APPROVED')`;
+  await sql.unsafe(readFileSync(join(__dirname, '../../src/db/migrations/05_billing.sql'), 'utf8'));
+  await sql.unsafe(readFileSync(join(__dirname, '../../src/db/migrations/10_billing_clients.sql'), 'utf8'));
   const migration = readFileSync(join(__dirname, '../../src/db/migrations/43_collection_clients.sql'), 'utf8');
   await sql.unsafe(migration);
   await sql.unsafe(migration);
@@ -96,4 +98,35 @@ test('invalid payment, missing client and incomplete filters are rejected', asyn
   await request(app).post('/collections').set('role', 'APPROVER').send({ ...body, client }).expect(403);
   await request(app).get('/collections?client_id=13').expect(400);
   await request(app).get('/collections?page=-1').expect(400);
+});
+
+test('history includes issued billing receipts under the correct client, period and status', async () => {
+  await sql`INSERT INTO billing_documents (document_number, document_type, financial_year,
+    client_id, client_kind, client_cluster_id, client_legal_name, client_billing_address,
+    supplier_gstin, supplier_state_code, place_of_supply_state_code, line_items,
+    taxable_value, total_amount, status, issued_at)
+    SELECT number, type, '2025-26', '37', 'school', 'west', 'Receipt School', 'Address',
+      '123', '36', '36', '[]'::jsonb, 120, 120, state, '2025-12-31T20:00:00Z'::timestamptz
+    FROM (VALUES ('RCT-01', 'receipt', 'issued'), ('RCT-02', 'receipt', 'cancelled'),
+      ('RCT-03', 'receipt', 'draft'), ('INV-01', 'tax_invoice', 'issued')) AS docs(number, type, state)`;
+
+  const clientQuery = { client_kind: 'school', client_cluster_id: 'west', client_id: '37' };
+  const history = (await request(app).get('/collections').query({ ...clientQuery, period: 'ALL' }).expect(200)).body;
+  assert.equal(history.total, 1);
+  const [row] = history.rows;
+  assert.equal(row.receipt_number, 'RCT-01');
+  assert.equal(row.payment_mode, null);
+  assert.equal(row.month, 1);
+  assert.equal(row.year, 2026);
+  assert.deepEqual(history.summary.APPROVED, { count: 1, amount: 120 });
+
+  const byNumber = (await request(app).get('/collections').query({ q: 'rct-01', status: 'APPROVED' }).expect(200)).body;
+  assert.equal(byNumber.rows[0].id, row.id);
+  for (const query of [{ ...clientQuery, client_cluster_id: 'north' }, { ...clientQuery, business_unit_id: unit },
+    { ...clientQuery, status: 'PENDING' }]) {
+    const filtered = (await request(app).get('/collections').query(query).expect(200)).body;
+    assert.equal(filtered.total, 0);
+    assert.deepEqual(filtered.rows, []);
+  }
+  await request(app).post(`/collections/${row.id}/approve`).expect(409);
 });
