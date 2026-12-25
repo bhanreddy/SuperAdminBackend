@@ -2,7 +2,7 @@ const jwt = require('jsonwebtoken');
 const sql = require('../config/db');
 const config = require('../config/env');
 const { schoolSupabaseAdmin } = require('../config/supabase');
-const { ROLES, getEffectivePermissions } = require('../config/rbac');
+const { ROLES, TASK_WORKSPACE_ROLES, getEffectivePermissions } = require('../config/rbac');
 const { resolveRequestActor } = require('../services/directoryAuth');
 
 function getJwtSecret() {
@@ -144,7 +144,8 @@ async function authenticateUser(req, res, next) {
         WHERE user_id = ${userRow.id}
       `;
       const permissions = getEffectivePermissions(normRole, overrides);
-      const assignedSchoolIds = [ROLES.CA,ROLES.CA_LEAD].includes(normRole) ? [] : await loadSchoolScope(userRow.id, isFounder);
+      const assignedSchoolIds = TASK_WORKSPACE_ROLES.has(normRole) || [ROLES.CA,ROLES.CA_LEAD].includes(normRole)
+        ? [] : await loadSchoolScope(userRow.id, isFounder);
 
       req.user = {
         id: userRow.id,
@@ -172,6 +173,14 @@ async function authenticateUser(req, res, next) {
         founderRole: isFounder ? 'FOUNDER' : null,
         role: normRole,
       };
+      // Task workspace accounts must never inherit unrelated legacy authenticated-only APIs.
+      if (TASK_WORKSPACE_ROLES.has(normRole)) {
+        const path = req.originalUrl.split('?')[0].replace(/\/+$/, '');
+        if (!/^\/api\/super-admin\/(?:tasks|notifications|connect)(?:\/|$)/.test(path)
+          && !/^\/api\/super-admin\/auth\/(?:me(?:\/photo)?|logout|change-password)$/.test(path)) {
+          return res.status(403).json({ error: 'This account has limited workspace access' });
+        }
+      }
       if ([ROLES.CA,ROLES.CA_LEAD].includes(normRole)) {
         const path = req.originalUrl.split('?')[0].replace(/\/+$/, '');
         const recoveryPath = ['/api/super-admin/auth/me', '/api/super-admin/auth/logout', '/api/super-admin/auth/change-password'].includes(path);

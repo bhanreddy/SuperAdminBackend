@@ -7,6 +7,7 @@ const {
   PERMISSIONS,
   ALL_PERMISSIONS,
   ROLES,
+  TASK_WORKSPACE_ROLES,
   normalizeRole,
   getEffectivePermissions,
   canManageRole,
@@ -454,6 +455,9 @@ router.post('/:id/deactivate', requirePermission(PERMISSIONS.USERS_MANAGE), asyn
         return res.status(400).json({ error: 'Invalid reassign_schools_to target' });
       }
       const [newSchoolAssignee] = await sql`SELECT id, role, status FROM internal_users WHERE id = ${reassign_schools_to} LIMIT 1`;
+      if (TASK_WORKSPACE_ROLES.has(newSchoolAssignee?.role)) {
+        return res.status(400).json({ error: 'Choose an account that can be assigned schools' });
+      }
       if (!newSchoolAssignee || newSchoolAssignee.status !== 'ACTIVE') {
         return res.status(400).json({ error: 'Target employee for school reassignment is not active' });
       }
@@ -607,8 +611,14 @@ router.post('/', requirePermission(PERMISSIONS.USERS_CREATE), async (req, res) =
     const normEmployeeId = employee_id.trim().toUpperCase();
     const normRole = normalizeRole(role);
     if (!isKnownRole(normRole)) return res.status(400).json({ error: 'Unknown role' });
+    if (TASK_WORKSPACE_ROLES.has(normRole) && (territory || assigned_schools?.length)) {
+      return res.status(400).json({ error: 'Task workspace roles use product access instead of territory or school assignments' });
+    }
     if([ROLES.CA,ROLES.CA_LEAD].includes(normRole))return res.status(400).json({error:'Create CA accounts from Books → CA access so their permissions and temporary password are configured correctly.'});
 
+    if (!['ACTIVE', 'INACTIVE', 'SUSPENDED', 'INVITED'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid status' });
+    }
     // Enforce reporting manager for active non-root employees
     if (status === 'ACTIVE' && !isRootRole(normRole)) {
       if (!manager_id) {
@@ -623,9 +633,6 @@ router.post('/', requirePermission(PERMISSIONS.USERS_CREATE), async (req, res) =
         return res.status(400).json({ error: 'Manager role is not valid for the selected user role' });
       }
     }
-    const validStatus = ['ACTIVE', 'INACTIVE', 'SUSPENDED', 'INVITED'].includes(status)
-      ? status
-      : 'ACTIVE';
 
     // Check duplicate
     const [existing] = await sql`
@@ -665,7 +672,7 @@ router.post('/', requirePermission(PERMISSIONS.USERS_CREATE), async (req, res) =
       ) VALUES (
         ${authUserId}, ${full_name.trim()}, ${normEmployeeId}, ${normEmail},
         ${phone || null}, ${pwdHash}, ${normRole}, ${job_title?.trim() || null}, ${manager_id || null},
-        ${territory || null}, ${validStatus}, ${req.user.id}
+        ${territory || null}, ${status}, ${req.user.id}
       )
       RETURNING id, employee_id, full_name, email, phone, role, job_title, manager_id, territory, status, created_at
     `;
@@ -752,6 +759,10 @@ router.patch('/:id', requirePermission(PERMISSIONS.USERS_MANAGE), async (req, re
     const updatedFullName = updates.full_name !== undefined ? updates.full_name : existing.full_name;
     const updatedPhone = updates.phone !== undefined ? updates.phone : existing.phone;
     const updatedRole = updates.role !== undefined ? updates.role : existing.role;
+    if (TASK_WORKSPACE_ROLES.has(updatedRole)) {
+      if (territory) return res.status(400).json({ error: 'Task workspace roles cannot have a sales territory' });
+      if (updatedRole !== existing.role) updates.territory = null;
+    }
     if([ROLES.CA,ROLES.CA_LEAD].includes(existing.role)||[ROLES.CA,ROLES.CA_LEAD].includes(updatedRole))return res.status(400).json({error:'Manage CA accounts from Books → CA access. CA accounts cannot be converted to another role.'});
     const updatedJobTitle = updates.job_title !== undefined ? updates.job_title : existing.job_title;
     const updatedManagerId = updates.manager_id !== undefined ? updates.manager_id : existing.manager_id;
@@ -936,6 +947,9 @@ router.post('/:id/schools', requirePermission(PERMISSIONS.SCHOOLS_ASSIGN), async
       SELECT id, employee_id, full_name, role, manager_id FROM internal_users WHERE id = ${id} LIMIT 1
     `;
     if (!targetUser) return res.status(404).json({ error: 'Target user not found' });
+    if (TASK_WORKSPACE_ROLES.has(targetUser.role) && school_ids.length) {
+      return res.status(400).json({ error: 'Task workspace roles cannot be assigned schools' });
+    }
     if (!req.user.isFounder && (
       targetUser.manager_id !== req.user.id || !canManageRole(req.user.role, targetUser.role)
     )) {

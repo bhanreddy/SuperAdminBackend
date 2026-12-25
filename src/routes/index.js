@@ -102,6 +102,7 @@ superAdmin.use('/revenue-os', require('./superadmin/revenueWorkspace'));
 superAdmin.use('/messenger', messengerRouter);
 
 // Internal company collaboration has its own employee/membership/RLS boundary.
+superAdmin.use('/tasks', require('./superadmin/tasks'));
 superAdmin.use('/connect', require('./superadmin/connect'));
 superAdmin.use('/notifications', require('./superadmin/notifications'));
 

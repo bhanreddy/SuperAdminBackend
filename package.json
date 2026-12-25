@@ -4,6 +4,9 @@
   "description": "Dedicated backend for the SuperAdmin Expo app — consolidates all super-admin and medical provisioning routes.",
   "main": "src/server.js",
   "scripts": {
+    "test:tasks": "node --test --test-concurrency=1 test/tasks/*.test.js",
+    "tasks:demo": "node test/tasks/demo.js",
+    "migrate:tasks": "node src/db/run-work-migration.js",
     "revenue": "node revenue/server.js",
     "revenue:cli": "node revenue/cli.js",
     "revenue:test": "node --test --test-concurrency=1 revenue/test/*.test.js",

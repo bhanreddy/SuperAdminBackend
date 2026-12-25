@@ -3,6 +3,8 @@ const { schoolSupabaseAdmin } = require('../../config/supabase');
 const { verifySuperAdminMiddleware } = require('../../middleware/verifySuperAdmin');
 const { getClusterServiceClient } = require('../../utils/clusterClient');
 
+const { medicalShopDirectory, readPosShop, isMissingTable } = require('../../utils/medicalShopDirectory');
+
 const router = express.Router();
 
 /**
@@ -32,52 +34,72 @@ async function withRetry(fn, { retries = 3, baseDelayMs = 1000 } = {}) {
   throw lastError;
 }
 
-async function findShopAndClient(id) {
-  const { data: clusters } = await schoolSupabaseAdmin.from('clusters').select('cluster_id').eq('status', 'active');
-  for (const c of clusters) {
+async function findShopAndClient(req, { includePos = false } = {}) {
+  const { id } = req.params;
+  const requestedCluster = req.query.cluster_id;
+  const { data: clusters, error } = await schoolSupabaseAdmin.from('clusters').select('cluster_id').eq('status', 'active');
+  if (error) throw error;
+  let failure;
+  for (const { cluster_id } of clusters || []) {
+    if (requestedCluster !== undefined && requestedCluster !== cluster_id) continue;
     try {
-      const client = await getClusterServiceClient(c.cluster_id, 'medical');
-      const { data } = await client.from('medical_profile').select('*').eq('id', id).maybeSingle();
-      if (data) return { shop: data, client, cluster_id: c.cluster_id };
-    } catch (err) {}
+      const client = await getClusterServiceClient(cluster_id, 'medical');
+      const { data, error } = await client.from('medical_profile').select('*').eq('id', id).maybeSingle();
+      if (error && !isMissingTable(error)) throw error;
+      if (data && !data.deleted_at && !Number(data._deleted)) return { shop: data, client, cluster_id };
+      // The caller chooses whether POS-backed records support this operation.
+      if (!data) {
+        const shop = await readPosShop(client, cluster_id, id);
+        if (shop) return includePos ? { shop, client, cluster_id } : { posOnly: true };
+      }
+    } catch (err) {
+      failure = err;
+    }
   }
+  if (failure) throw new Error('Medical shop lookup unavailable');
   return { shop: null, client: null, cluster_id: null };
 }
 
-/**
- * @route   GET /api/v1/medical/shops
- * @desc    Get all medical shops
- * @access  Private (SuperAdmin)
- */
+async function managePosShop(client, ownerId, action, changes = {}) {
+  const { data, error } = await client.rpc('manage_superadmin_medical_shop', {
+    p_owner_id: ownerId,
+    p_action: action,
+    p_changes: changes,
+  });
+  if (error) throw error;
+  return data === true;
+}
+
+function missingProfile(res, posOnly) {
+  if (posOnly) {
+    return res.status(409).json({ success: false, error: 'This shop has no SuperAdmin onboarding profile.' });
+  }
+  return res.status(404).json({ success: false, error: 'Shop not found' });
+}
+
 router.get('/shops', verifySuperAdminMiddleware, async (req, res) => {
   try {
     const { data: clusters, error } = await schoolSupabaseAdmin.from('clusters').select('cluster_id').eq('status', 'active');
     if (error) throw error;
-    let allShops = [];
-    let unreachable = false;
-
-    await Promise.all((clusters || []).map(async (c) => {
+    const results = await Promise.all((clusters || []).map(async ({ cluster_id }) => {
       try {
-        const client = await getClusterServiceClient(c.cluster_id, 'medical');
-        const { data, error } = await client.from('medical_profile').select('*');
-        if (error) throw error;
-        allShops.push(...data);
+        const client = await getClusterServiceClient(cluster_id, 'medical');
+        return await medicalShopDirectory(client, cluster_id);
       } catch (err) {
-        console.error(`Failed to fetch medical shops from ${c.cluster_id}:`, err.message);
-        unreachable = true;
+        console.error('Medical shop directory unavailable', cluster_id, err.code);
+        return { rows: [], partial: true };
       }
     }));
-
+    const allShops = results.flatMap(result => result.rows);
+    const partial = results.some(result => result.partial);
+    if (!results.length || (partial && !allShops.length)) {
+      return res.status(503).json({ success: false, error: 'Medical shops are temporarily unavailable. Please retry.' });
+    }
     allShops.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-
-    res.status(200).json({
-      success: true,
-      data: allShops,
-      cluster_unreachable: unreachable
-    });
+    return res.json({ success: true, data: allShops, cluster_unreachable: partial });
   } catch (error) {
-    console.error('Failed to fetch medical shops', error.message);
-    res.status(500).json({ success: false, error: error.message });
+    console.error('Failed to fetch medical shops', error.code);
+    return res.status(503).json({ success: false, error: 'Medical shops are temporarily unavailable. Please retry.' });
   }
 });
 
@@ -93,6 +115,7 @@ const SUBSCRIPTION_STATUSES = new Set([
 ]);
 
 const BILLING_CYCLES = new Set(['monthly', 'annual']);
+const MEDICAL_PLANS = new Set(['trial', 'basic', 'pro', 'custom']);
 
 /** PostgREST: table missing from schema / not exposed to API. */
 function isMissingUsersTableError(err) {
@@ -151,10 +174,12 @@ router.get(
     try {
       const shopId = req.params.id;
 
-      const { shop, client } = await findShopAndClient(shopId);
+      const { shop, client } = await findShopAndClient(req, { includePos: true });
       if (!shop) return res.status(404).json({ success: false, error: 'Shop not found' });
 
-      const { data: userRow, usersTableMissing, error: userErr } = await getPosUserRow(client, shopId);
+      const { data: userRow, usersTableMissing, error: userErr } = shop.source === 'pos'
+        ? { data: { clinic_id: shop.clinic_id } }
+        : await getPosUserRow(client, shopId);
       if (userErr) throw userErr;
 
       if (usersTableMissing) {
@@ -201,6 +226,7 @@ router.get(
                 .from('clinic_subscriptions')
                 .select('*')
                 .eq('clinic_id', clinicId)
+                .is('deleted_at', null).eq('_deleted', 0)
                 .order('created_at', { ascending: false })
                 .limit(1)
                 .maybeSingle(),
@@ -280,10 +306,12 @@ router.patch(
         sync_clinic_plan = true,
       } = req.body || {};
 
-      const { shop, client } = await findShopAndClient(shopId);
-      if (!shop) return res.status(404).json({ success: false, error: 'Shop not found' });
+      const { shop, client, posOnly } = await findShopAndClient(req, { includePos: true });
+      if (!shop) return missingProfile(res, posOnly);
 
-      const { data: userRow, usersTableMissing, error: userErr } = await getPosUserRowPatch(client, shopId);
+      const { data: userRow, usersTableMissing, error: userErr } = shop.source === 'pos'
+        ? { data: { clinic_id: shop.clinic_id } }
+        : await getPosUserRowPatch(client, shopId);
       if (userErr) throw userErr;
       if (usersTableMissing) {
         return res.status(400).json({
@@ -302,17 +330,20 @@ router.patch(
 
       const clinicId = userRow.clinic_id;
 
-      const { data: existingSub } = await withRetry(
+      const { data: existingSub, error: existingSubError } = await withRetry(
         () =>
           client
             .from('clinic_subscriptions')
             .select('*')
             .eq('clinic_id', clinicId)
+            .is('deleted_at', null).eq('_deleted', 0)
             .order('created_at', { ascending: false })
             .limit(1)
             .maybeSingle(),
         { retries: 2, baseDelayMs: 1000 },
       );
+
+      if (existingSubError) throw existingSubError;
 
       if (status !== undefined && !SUBSCRIPTION_STATUSES.has(status)) {
         return res.status(400).json({
@@ -324,7 +355,7 @@ router.patch(
         return res.status(400).json({ success: false, error: 'billing_cycle must be monthly or annual' });
       }
 
-      if (plan_name !== undefined) {
+      if (plan_name !== undefined && !MEDICAL_PLANS.has(plan_name) && plan_name !== existingSub?.plan_name) {
         const { data: planRow, error: pErr } = await client
           .from('subscription_plans')
           .select('name')
@@ -375,11 +406,12 @@ router.patch(
         subscriptionRow = updated;
       }
 
-      if (sync_clinic_plan && plan_name !== undefined) {
-        await withRetry(
+      if (sync_clinic_plan && MEDICAL_PLANS.has(plan_name)) {
+        const { error: syncError } = await withRetry(
           () => client.from('clinics').update({ plan: plan_name }).eq('id', clinicId),
           { retries: 2, baseDelayMs: 1000 },
-        ).catch((e) => console.warn('clinics.plan sync failed', e.message));
+        );
+        if (syncError) throw syncError;
       }
 
       res.status(200).json({
@@ -395,6 +427,17 @@ router.patch(
   },
 );
 
+// The SuperAdmin form sends DD/MM/YYYY. Keep ISO input for existing API clients.
+function parseTrialEnd(value) {
+  if (value == null || value === '') return new Date(Date.now() + 30 * 86400000).toISOString();
+  if (typeof value !== 'string') return null;
+  const input = value.trim().replace(/^(\d{2})\/(\d{2})\/(\d{4})$/, '$3-$2-$1');
+  const date = input.slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}(?:T.+)?$/.test(input) || !Number.isFinite(Date.parse(input))) return null;
+  if (new Date(date).toISOString().slice(0, 10) !== date) return null;
+  return new Date(input).toISOString();
+}
+
 /**
  * @route   POST /api/v1/medical/shops
  * @desc    Create a new medical shop
@@ -402,180 +445,129 @@ router.patch(
  */
 router.post('/shops', verifySuperAdminMiddleware, async (req, res) => {
   try {
-    const {
-      medical_name,
-      owner_name,
-      email,
-      password,
-      gst_number,
-      drug_license_number,
-      address_line_1,
-      address_line_2,
-      city,
-      state,
-      pincode,
-      phone_number,
-      logo_url,
-      plan,
-      amount_paid,
-      razorpay_key_id,
-      razorpay_plan_id,
-      trial_ends_at,
-    } = req.body;
-
-    // Basic validation
-    if (
-      !medical_name ||
-      !owner_name ||
-      !email ||
-      !password ||
-      !gst_number ||
-      !drug_license_number ||
-      !address_line_1 ||
-      !city ||
-      !state ||
-      !pincode ||
-      !phone_number
-    ) {
-      return res.status(400).json({
-        success: false,
-        error: 'Missing required fields',
-      });
+    const body = req.body || {};
+    const required = [
+      'medical_name', 'owner_name', 'email', 'gst_number', 'drug_license_number',
+      'address_line_1', 'city', 'state', 'pincode', 'phone_number',
+    ];
+    if (required.some(key => typeof body[key] !== 'string' || !body[key].trim()) ||
+        typeof body.password !== 'string' || !body.password) {
+      return res.status(400).json({ success: false, error: 'Missing required fields' });
     }
 
-    // 1. Auto-assign cluster
+    // Match Medical POS sign-in and registration before creating any Auth user.
+    const email = body.email.trim().toLowerCase();
+    const phone = body.phone_number.trim().replace(/[\s()-]/g, '');
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ success: false, error: 'Enter a valid owner email address.' });
+    }
+    if (body.password.length < 8 || body.password.length > 128 || !body.password.trim()) {
+      return res.status(400).json({ success: false, error: 'Use 8 to 128 characters for the owner password.' });
+    }
+    if (!/^\+?\d{10,15}$/.test(phone) || !/^\d{6}$/.test(body.pincode.trim())) {
+      return res.status(400).json({ success: false, error: 'Enter a valid phone number and a six-digit pincode.' });
+    }
+    if (body.gst_number.trim().length !== 15 || body.drug_license_number.trim().length < 3) {
+      return res.status(400).json({ success: false, error: 'Enter a 15-character GSTIN and a valid drug license number.' });
+    }
+
+    const trialEnd = parseTrialEnd(body.trial_ends_at);
+    if (!trialEnd) {
+      return res.status(400).json({ success: false, error: 'Enter a valid trial end date in DD/MM/YYYY format.' });
+    }
+    const plan = String(body.plan || 'trial').trim().toLowerCase();
+    const amount = typeof body.amount_paid === 'number' || typeof body.amount_paid === 'string'
+      ? Number(body.amount_paid) : body.amount_paid == null ? 0 : NaN;
+    if (!MEDICAL_PLANS.has(plan) || !Number.isFinite(amount) || amount < 0) {
+      return res.status(400).json({ success: false, error: 'Check the subscription plan and amount paid.' });
+    }
+
     const { data: clusters, error: clusterErr } = await schoolSupabaseAdmin
       .from('clusters')
-      .select('*')
+      .select('cluster_id, medical_count, max_schools, medical_backend_url')
       .eq('status', 'active');
-
     if (clusterErr) throw clusterErr;
-
     const available = clusters.filter(c => (c.medical_count || 0) < c.max_schools);
-    if (available.length === 0) {
-      return res.status(503).json({ error: 'All clusters at capacity. Add a new cluster before onboarding more medical shops.' });
+    if (!available.length) {
+      return res.status(503).json({ success: false, error: 'All clusters at capacity. Add a new cluster before onboarding more medical shops.' });
     }
-
     available.sort((a, b) => (a.medical_count || 0) - (b.medical_count || 0));
     const assigned = available[0];
-
     const targetClient = await getClusterServiceClient(assigned.cluster_id, 'medical');
+    const shop = {
+      medical_name: body.medical_name.trim(),
+      owner_name: body.owner_name.trim(),
+      gst_number: body.gst_number.trim().toUpperCase(),
+      drug_license_number: body.drug_license_number.trim(),
+      address_line_1: body.address_line_1.trim(),
+      address_line_2: body.address_line_2 || null,
+      city: body.city.trim(),
+      state: body.state.trim(),
+      pincode: body.pincode.trim(),
+      phone_number: phone,
+      logo_url: body.logo_url || null,
+      plan,
+      amount_paid: amount,
+      cluster_id: assigned.cluster_id,
+      backend_url: assigned.medical_backend_url,
+      razorpay_key_id: body.razorpay_key_id || null,
+      razorpay_plan_id: body.razorpay_plan_id || null,
+      trial_ends_at: trialEnd,
+    };
 
-    // 2. Create auth user (with retry for transient network errors)
-    const { data: authData, error: authError } = await withRetry(
-      () =>
-        targetClient.auth.admin.createUser({
-          email,
-          password,
-          email_confirm: true,
-          user_metadata: { full_name: owner_name },
-        }),
-      { retries: 3, baseDelayMs: 1500 },
-    );
-
-    if (authError) {
-      throw new Error(`Failed to create auth user: ${authError.message}`);
-    }
-
-    const userId = authData.user.id;
-    const slug = medical_name.toLowerCase().replace(/[^a-z0-9]/g, '-') + '-' + Math.random().toString(36).substring(2, 7);
-
-    // 2. Insert medical profile (Legacy / SuperAdmin view)
-    const { data: profileData, error: profileError } = await withRetry(
-      () =>
-        targetClient
-          .from('medical_profile')
-          .insert([
-            {
-              id: userId,
-              medical_name,
-              owner_name,
-              gst_number,
-              drug_license_number,
-              address_line_1,
-              address_line_2,
-              city,
-              state,
-              pincode,
-              phone_number,
-              logo_url,
-              plan: plan || 'trial',
-              amount_paid: amount_paid || 0,
-              cluster_id: assigned.cluster_id,
-              backend_url: assigned.medical_backend_url,
-              razorpay_key_id: razorpay_key_id || null,
-              razorpay_plan_id: razorpay_plan_id || null,
-              subscription_status: 'trial',
-              trial_ends_at: trial_ends_at ? new Date(trial_ends_at).toISOString() : new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-              onboarding_status: 'pending_build',
-            },
-          ])
-          .select()
-          .single(),
-      { retries: 3, baseDelayMs: 1500 },
-    );
-
-    if (profileError) {
-      await withRetry(() => targetClient.auth.admin.deleteUser(userId), { retries: 2 }).catch(() => {});
-      throw new Error(`Failed to insert medical_profile: ${profileError.message}`);
-    }
-
-    // 3. Sync to new 'clinics' table (Multitenant schema)
-    const { data: clinicData, error: clinicError } = await withRetry(
-      () =>
-        targetClient
-          .from('clinics')
-          .insert([
-            {
-              name: medical_name,
-              slug: slug,
-              address: address_line_1,
-              phone: phone_number,
-              email: email,
-              gstin: gst_number,
-              drug_licence_number: drug_license_number,
-              logo_url: logo_url,
-              plan: plan || 'trial'
-            },
-          ])
-          .select()
-          .single(),
-      { retries: 2, baseDelayMs: 1000 },
-    );
-
-    if (!clinicError && clinicData) {
-      // 4. Link user to clinic in 'users' table
-      await withRetry(
-        () =>
-          targetClient.from('users').insert([
-            {
-              id: userId,
-              clinic_id: clinicData.id,
-              full_name: owner_name,
-              phone: phone_number,
-              role: 'OWNER',
-              is_active: true
-            },
-          ]),
-        { retries: 2, baseDelayMs: 1000 },
-      ).catch((e) => console.warn('[sync] Failed to create users row:', e.message));
-    } else if (clinicError) {
-      console.warn('[sync] Failed to create clinics row:', clinicError.message);
-    }
-
-    // 5. Increment medical_count
-    await schoolSupabaseAdmin
-      .from('clusters')
-      .update({ medical_count: (assigned.medical_count || 0) + 1 })
-      .eq('cluster_id', assigned.cluster_id);
-
-    res.status(201).json({
-      success: true,
-      data: profileData,
+    // Only provision an identity created by this request. Never attach an existing login.
+    const { data: authData, error: authError } = await targetClient.auth.admin.createUser({
+      email, password: body.password, email_confirm: true,
+      user_metadata: { full_name: shop.owner_name },
     });
+    if (authError || !authData?.user?.id) {
+      const duplicate = ['email_exists', 'user_already_exists'].includes(authError?.code) ||
+        authError?.status === 409 || /already|exists|registered/i.test(authError?.message || '');
+      if (duplicate) return res.status(409).json({ success: false, error: 'An account with this email already exists' });
+      if (authError?.status === 400 || authError?.status === 422) {
+        return res.status(400).json({ success: false, error: 'Check the owner email and password.' });
+      }
+      return res.status(503).json({ success: false, error: 'The owner login service is unavailable.' });
+    }
+
+    const owner = authData.user;
+    const { data, error } = await targetClient.rpc('provision_medical_shop_owner', {
+      p_user_id: owner.id, p_email: owner.email || email, p_shop: shop,
+    });
+    if (error) {
+      // PostgreSQL/PostgREST rejected the transaction. A lost response, however,
+      // could mean it committed, so never delete the login on a network error.
+      if (/^(?:22...|23...|42...|P0001|PGRST20[0-5])$/.test(error.code)) {
+        const cleanup = await targetClient.auth.admin.deleteUser(owner.id).catch(() => ({ error: true }));
+        if (cleanup.error) console.error('[medical] Owner cleanup failed', owner.id);
+      } else {
+        console.error('[medical] Check provisioning outcome for owner', owner.id);
+      }
+      console.error('[medical] Owner provisioning failed', assigned.cluster_id, error.code);
+      const conflict = error.code === '23505';
+      return res.status(conflict ? 409 : 503).json({
+        success: false,
+        error: conflict ? 'Medical shop or owner already exists' : 'Could not confirm medical shop and owner setup. Check the shop list before retrying.',
+      });
+    }
+    if (data?.id !== owner.id || data.role !== 'OWNER' || !data.clinic_id) {
+      return res.status(503).json({ success: false, error: 'Could not confirm medical shop and owner setup' });
+    }
+
+    // The shop has committed. A registry refresh can reconcile a stale count.
+    try {
+      const { error: countError } = await schoolSupabaseAdmin.from('clusters')
+        .update({ medical_count: (assigned.medical_count || 0) + 1 })
+        .eq('cluster_id', assigned.cluster_id);
+      if (countError) throw countError;
+    } catch (err) {
+      console.warn('[medical] Cluster count refresh needed', assigned.cluster_id);
+    }
+
+    return res.status(201).json({ success: true, data });
   } catch (error) {
-    console.error('Failed to create medical shop', error.message);
-    res.status(500).json({ success: false, error: error.message });
+    console.error('Failed to create medical shop', error.code);
+    return res.status(503).json({ success: false, error: 'Could not confirm medical shop and owner setup' });
   }
 });
 
@@ -604,8 +596,13 @@ router.put('/shops/:id', verifySuperAdminMiddleware, async (req, res) => {
       return res.status(400).json({ success: false, error: 'No valid fields to update' });
     }
 
-    const { shop, client } = await findShopAndClient(id);
-    if (!shop) return res.status(404).json({ success: false, error: 'Shop not found' });
+    const { shop, client, posOnly } = await findShopAndClient(req, { includePos: true });
+    if (!shop) return missingProfile(res, posOnly);
+    if (shop.source === 'pos') {
+      if (!await managePosShop(client, id, 'edit', updates)) return missingProfile(res, false);
+      const updated = await readPosShop(client, shop.cluster_id, id);
+      return res.json({ success: true, data: updated });
+    }
 
     const { data: profileData, error: profileError } = await withRetry(
       () =>
@@ -662,12 +659,12 @@ router.patch('/shops/:id/password', verifySuperAdminMiddleware, async (req, res)
     const { id } = req.params;
     const { password } = req.body;
 
-    if (!password || password.length < 6) {
+    if (typeof password !== 'string' || password.length < 6) {
       return res.status(400).json({ success: false, error: 'Password must be at least 6 characters' });
     }
 
-    const { shop, client } = await findShopAndClient(id);
-    if (!shop) return res.status(404).json({ success: false, error: 'Shop not found' });
+    const { shop, client, posOnly } = await findShopAndClient(req, { includePos: true });
+    if (!shop) return missingProfile(res, posOnly);
 
     const { error } = await withRetry(
       () => client.auth.admin.updateUserById(id, { password }),
@@ -697,8 +694,13 @@ router.patch('/shops/:id/verify', verifySuperAdminMiddleware, async (req, res) =
       return res.status(400).json({ success: false, error: 'verified must be a boolean' });
     }
 
-    const { shop, client } = await findShopAndClient(id);
-    if (!shop) return res.status(404).json({ success: false, error: 'Shop not found' });
+    const { shop, client, posOnly } = await findShopAndClient(req, { includePos: true });
+    if (!shop) return missingProfile(res, posOnly);
+    if (shop.source === 'pos') {
+      if (!await managePosShop(client, id, 'verify', { verified })) return missingProfile(res, false);
+      return res.json({ success: true, data: { ...shop, verified } });
+    }
+
 
     const { data, error } = await withRetry(
       () =>
@@ -722,43 +724,34 @@ router.patch('/shops/:id/verify', verifySuperAdminMiddleware, async (req, res) =
 
 /**
  * @route   DELETE /api/v1/medical/shops/:id
- * @desc    Delete a medical shop and its auth user
+ * @desc    Archive a POS shop or remove an unlinked legacy profile
  * @access  Private (SuperAdmin)
  */
 router.delete('/shops/:id', verifySuperAdminMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
 
-    const { shop, client, cluster_id } = await findShopAndClient(id);
-    if (!shop) return res.status(404).json({ success: false, error: 'Shop not found' });
+    const { shop, client, cluster_id, posOnly } = await findShopAndClient(req, { includePos: true });
+    if (!shop) return missingProfile(res, posOnly);
 
-    const { error: profileError } = await withRetry(
-      () => client.from('medical_profile').delete().eq('id', id),
-      { retries: 2, baseDelayMs: 1000 },
-    );
-    if (profileError) throw profileError;
-
-    if (cluster_id) {
-      const { data: cluster } = await schoolSupabaseAdmin
-        .from('clusters')
-        .select('medical_count')
-        .eq('cluster_id', cluster_id)
-        .single();
-      
-      if (cluster) {
-        await schoolSupabaseAdmin
-          .from('clusters')
-          .update({ medical_count: Math.max(0, (cluster.medical_count || 0) - 1) })
-          .eq('cluster_id', shop.cluster_id);
-      }
+    const archived = await managePosShop(client, id, 'delete');
+    if (!archived) {
+      if (shop.source === 'pos') return missingProfile(res, false);
+      // An unlinked legacy profile has its own login and no POS history.
+      const { error: authError } = await client.auth.admin.deleteUser(id, true);
+      if (authError) throw authError;
+      const { error: profileError } = await client.from('medical_profile').delete().eq('id', id);
+      if (profileError) throw profileError;
     }
 
-    await withRetry(
-      () => client.auth.admin.deleteUser(id),
-      { retries: 2, baseDelayMs: 1000 },
-    ).catch((err) => {
-      console.warn(`Auth user deletion failed for ${id}: ${err.message} (profile already removed)`);
-    });
+    try {
+      const { rows, partial } = await medicalShopDirectory(client, cluster_id, true);
+      if (!partial) {
+        await schoolSupabaseAdmin.from('clusters').update({ medical_count: rows.length }).eq('cluster_id', cluster_id);
+      }
+    } catch (countError) {
+      console.warn('[medical] Cluster count refresh needed', cluster_id, countError.code);
+    }
 
     res.status(200).json({ success: true });
   } catch (error) {
@@ -787,8 +780,8 @@ router.patch('/shops/:id/onboarding-status', verifySuperAdminMiddleware, async (
       setObj.onboarding_completed_at = new Date().toISOString();
     }
 
-    const { shop, client } = await findShopAndClient(id);
-    if (!shop) return res.status(404).json({ success: false, error: 'Shop not found' });
+    const { shop, client, posOnly } = await findShopAndClient(req);
+    if (!shop) return missingProfile(res, posOnly);
 
     const { data: updated, error } = await client
       .from('medical_profile')
@@ -813,9 +806,7 @@ router.patch('/shops/:id/onboarding-status', verifySuperAdminMiddleware, async (
  */
 router.get('/shops/:id/build-config', verifySuperAdminMiddleware, async (req, res) => {
   try {
-    const { id } = req.params;
-    
-    const { shop, cluster_id } = await findShopAndClient(id);
+    const { shop, cluster_id } = await findShopAndClient(req, { includePos: true });
     if (!shop) {
       return res.status(404).json({ success: false, error: 'Shop not found' });
     }
@@ -823,7 +814,7 @@ router.get('/shops/:id/build-config', verifySuperAdminMiddleware, async (req, re
     const { data: cluster, error: clusterErr } = await schoolSupabaseAdmin
       .from('clusters')
       .select('*')
-      .eq('cluster_id', cluster_id || 'cluster_a')
+      .eq('cluster_id', cluster_id)
       .single();
 
     if (clusterErr || !cluster) {
@@ -863,7 +854,13 @@ VITE_RAZORPAY_KEY_ID=${shop.razorpay_key_id || ''}
         env_file,
         tauri_config_changes,
         setup_commands,
-        subscription_info
+        subscription_info,
+        shop: {
+          cluster_id,
+          backend_url: cluster.medical_backend_url,
+          onboarding_status: shop.onboarding_status || 'pending_build',
+          source: shop.source === 'pos' ? 'pos' : 'profile',
+        },
       }
     });
   } catch (err) {

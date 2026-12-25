@@ -5,6 +5,10 @@
 
 const {BOOKS_PERMISSIONS,BOOKS_PERMISSION_SET}=require('./booksPermissions');
 const ROLES = {
+  TASK_CONTRIBUTOR: 'TASK_CONTRIBUTOR',
+  SOFTWARE_ENGINEER: 'SOFTWARE_ENGINEER',
+  TECHNICAL_INTERN: 'TECHNICAL_INTERN',
+  TECHNICAL_MANAGER: 'TECHNICAL_MANAGER',
   CA: 'CA',
   CA_LEAD: 'CA_LEAD',
   FOUNDER: 'FOUNDER',
@@ -27,6 +31,14 @@ const ROLES = {
 };
 
 const PERMISSIONS = {
+  TASKS_READ: 'tasks.read',
+  TASKS_CONTRIBUTE: 'tasks.contribute',
+  TASKS_MANAGE: 'tasks.manage',
+  TASKS_REVIEW: 'tasks.review',
+  TASKS_REVIEW_OVERRIDE: 'tasks.review.override',
+  TASKS_IMPORT: 'tasks.import',
+  TASKS_EXPORT: 'tasks.export',
+  TASKS_ADMIN: 'tasks.admin',
   // School permissions
   SCHOOLS_READ_ALL: 'schools.read.all',
   SCHOOLS_READ_ASSIGNED: 'schools.read.assigned',
@@ -79,6 +91,7 @@ const PERMISSIONS = {
   AUDIT_READ: 'audit.read',
   ANALYTICS_READ: 'analytics.read',
 
+  SMARTQR_AGENT: 'smartqr.agent',
   CURRICULUM_READ: 'curriculum.read',
   CURRICULUM_AUTHOR: 'curriculum.author',
   CURRICULUM_REVIEW: 'curriculum.review',
@@ -92,7 +105,16 @@ const PERMISSIONS = {
 
 const ALL_PERMISSIONS = [...Object.values(PERMISSIONS),...BOOKS_PERMISSIONS];
 
+// These accounts use the internal tracker and Connect. A reporting line never grants product access.
+const TASK_WORKSPACE_ROLES = new Set([
+  ROLES.TASK_CONTRIBUTOR, ROLES.SOFTWARE_ENGINEER, ROLES.TECHNICAL_INTERN, ROLES.TECHNICAL_MANAGER,
+]);
+const contributor = [PERMISSIONS.TASKS_READ, PERMISSIONS.TASKS_CONTRIBUTE];
 const ROLE_PERMISSIONS = {
+  [ROLES.TASK_CONTRIBUTOR]: [...contributor],
+  [ROLES.SOFTWARE_ENGINEER]: [...contributor],
+  [ROLES.TECHNICAL_INTERN]: [...contributor],
+  [ROLES.TECHNICAL_MANAGER]: [...contributor, PERMISSIONS.TASKS_MANAGE, PERMISSIONS.TASKS_REVIEW],
   [ROLES.CA]: [],
   [ROLES.FOUNDER]: ALL_PERMISSIONS,
   [ROLES.SUPER_ADMIN]: ALL_PERMISSIONS,
@@ -281,6 +303,7 @@ function getEffectivePermissions(role, overrides = []) {
   const effective = new Set(getRolePermissions(norm));
   for (const override of overrides) {
     if (!override || !ALL_PERMISSIONS.includes(override.permission)) continue;
+    if (TASK_WORKSPACE_ROLES.has(norm) && !override.permission.startsWith('tasks.')) continue;
     if(norm===ROLES.CA&&!BOOKS_PERMISSION_SET.has(override.permission))continue;
     if (norm === ROLES.TERRITORY_SUPER_ADMIN && !TERRITORY_NON_SALES_GRANTS.has(override.permission)) continue;
     if (String(override.effect).toUpperCase() === 'DENY') effective.delete(override.permission);
@@ -293,6 +316,11 @@ const MANAGER_ROLE_CHILDREN = {
   [ROLES.SALES_MANAGER]: [ROLES.SALES_EXECUTIVE],
   [ROLES.IMPLEMENTATION_MANAGER]: [ROLES.IMPLEMENTATION_EXECUTIVE],
   [ROLES.SUPPORT_MANAGER]: [ROLES.SUPPORT_EXECUTIVE, ROLES.TECHNICAL_SUPPORT],
+  [ROLES.TECHNICAL_MANAGER]: [
+    ROLES.SOFTWARE_ENGINEER, ROLES.TECHNICAL_INTERN, ROLES.TASK_CONTRIBUTOR,
+    ROLES.QA, ROLES.TECHNICAL_SUPPORT, ROLES.DEPLOYMENT_MANAGER,
+  ],
+  [ROLES.DEPLOYMENT_MANAGER]: [ROLES.QA],
   [ROLES.OPERATIONS_MANAGER]: [],
 };
 
@@ -314,6 +342,7 @@ function canManageRole(managerRole, childRole) {
 
 module.exports = {
   ROLES,
+  TASK_WORKSPACE_ROLES,
   PERMISSIONS,
   ALL_PERMISSIONS,
   ROLE_PERMISSIONS,

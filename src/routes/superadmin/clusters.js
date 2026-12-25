@@ -8,6 +8,8 @@ const { sendResponse } = require('../../utils/apiResponse');
 const fetch = require('node-fetch'); // Use for validate endpoint pinging
 const { getClusterServiceClient } = require('../../utils/clusterClient');
 
+const { medicalShopDirectory } = require('../../utils/medicalShopDirectory');
+
 const PUBLIC_COLUMNS = `
   cluster_id,
   label,
@@ -73,11 +75,9 @@ router.get('/', async (req, res) => {
 
       try {
         const medicalClient = await getClusterServiceClient(c.cluster_id, 'medical');
-        const { count, error: medErr } = await medicalClient
-          .from('medical_shops')
-          .select('*', { count: 'exact', head: true });
-        if (!medErr && count !== null) {
-          liveMedicalCount = count;
+        const { rows, partial } = await medicalShopDirectory(medicalClient, c.cluster_id, true);
+        if (!partial) {
+          liveMedicalCount = rows.length;
           // Sync back to clusters table if drifted
           if (liveMedicalCount !== c.medical_count) {
             await schoolSupabaseAdmin.from('clusters')

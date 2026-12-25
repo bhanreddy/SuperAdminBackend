@@ -3,7 +3,7 @@ const sql = require('../../config/db');
 const { schoolSupabase, schoolSupabaseAdmin } = require('../../config/supabase');
 const { sendResponse } = require('../../utils/apiResponse');
 const { authenticateUser } = require('../../middleware/rbac');
-const { ROLES, getEffectivePermissions } = require('../../config/rbac');
+const { ROLES, TASK_WORKSPACE_ROLES, getEffectivePermissions } = require('../../config/rbac');
 const { verifyPassword, hashPassword } = require('../../utils/passwords');
 const { logAudit } = require('../../services/auditLogger');
 const {
@@ -184,7 +184,7 @@ router.post(['/login','/ca/login'], async (req, res) => {
     }
 
     // Fetch assigned schools
-    const schoolRows = await sql`
+    const schoolRows = TASK_WORKSPACE_ROLES.has(user.role) ? [] : await sql`
       WITH RECURSIVE reports AS (
         SELECT id FROM internal_users WHERE id = ${user.id}
         UNION ALL
