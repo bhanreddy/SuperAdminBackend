@@ -245,7 +245,8 @@ test('notification reads and deletes stay inside the caller account', async () =
 
   const platform = await authed('get', '/api/super-admin/founder/notifications', tokens.super);
   assert.equal(platform.status, 200);
-  assert.equal(platform.body.length, 2);
+  assert.deepEqual(platform.body, []);
+  assert.equal((await authed('delete', `/api/super-admin/founder/notifications/${IDS.noteB}`, tokens.super)).status, 404);
 });
 
 test('directory email does not grant another account, and an inactive binding does not fall through', async () => {

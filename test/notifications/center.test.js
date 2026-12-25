@@ -697,3 +697,37 @@ test("Connect read state is mirrored in both directions, including reads before 
       .read_at,
   );
 });
+
+test("the school boundary expires old school inbox copies and preserves company and Connect delivery", async () => {
+  await sql`ALTER TABLE notifications ADD COLUMN school_id integer, ADD COLUMN deleted_at timestamptz`;
+  const schoolId = randomUUID();
+  const companyId = randomUUID();
+  const otherSchoolId = randomUUID();
+  const sourceKey = (id) => "public.notifications:" + id + ":insert";
+  await sql`INSERT INTO notifications (id,user_id,title,school_id) VALUES (${schoolId},${bob.id},'School-only',101)`;
+  const [old] = await sql`
+    INSERT INTO superadmin_notification_events(source_key,channel,kind,title,audience)
+    VALUES (${sourceKey(schoolId)},'system','legacy','Old school copy',
+            jsonb_build_object('mode','direct','user_ids',jsonb_build_array(${bob.id}::text)))
+    RETURNING id
+  `;
+  const [copy] = await sql`INSERT INTO superadmin_notification_inbox(event_id,user_id) VALUES(${old.id},${bob.id}) RETURNING id`;
+
+  await require("../../src/db/run-notification-migration").migrate(sql, "45_school_notification_boundary.sql");
+  await require("../../src/db/run-notification-migration").migrate(sql, "45_school_notification_boundary.sql");
+  await assert.rejects(service.update(bob, copy.id, "read"), /Notification not found/);
+  // Even a direct inbox update cannot change a SchoolIMS recipient's read state.
+  await sql`UPDATE superadmin_notification_inbox SET read_at=now() WHERE id=${copy.id}`;
+  const [school] = await sql`SELECT read_at FROM notifications WHERE id=${schoolId}`;
+  assert.equal(school.read_at, null);
+
+  await sql`INSERT INTO notifications (id,user_id,title,school_id) VALUES
+    (${otherSchoolId},${bob.id},'New school-only',202),(${companyId},${bob.id},'Company-only',NULL)`;
+  await drain();
+  assert.equal((await sql`SELECT id FROM superadmin_notification_events WHERE source_key=${sourceKey(otherSchoolId)}`).length, 0);
+  const [company] = await sql`SELECT i.id FROM superadmin_notification_inbox i
+    JOIN superadmin_notification_events e ON e.id=i.event_id
+    WHERE i.user_id=${bob.id} AND e.source_key=${sourceKey(companyId)}`;
+  await service.update(bob, company.id, "read");
+  assert.ok((await sql`SELECT read_at FROM notifications WHERE id=${companyId}`)[0].read_at);
+});

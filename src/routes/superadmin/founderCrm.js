@@ -38,9 +38,9 @@ router.get('/analytics', async (req, res) => {
         SELECT 
           (SELECT COALESCE(sum(amount), 0) FROM collections WHERE status = 'APPROVED') AS approved_income,
           (SELECT COALESCE(sum(amount), 0) FROM collections WHERE status = 'PENDING') AS pending_collections,
-          (SELECT COALESCE(sum(amount), 0) FROM expenses WHERE status = 'APPROVED' AND school_id IS NULL) AS approved_expenses,
+          (SELECT COALESCE(sum(amount), 0) FROM public.company_expenses WHERE status = 'APPROVED') AS approved_expenses,
           ((SELECT COALESCE(sum(amount), 0) FROM collections WHERE status = 'APPROVED') - 
-           (SELECT COALESCE(sum(amount), 0) FROM expenses WHERE status = 'APPROVED' AND school_id IS NULL)) AS net_profit
+           (SELECT COALESCE(sum(amount), 0) FROM public.company_expenses WHERE status = 'APPROVED')) AS net_profit
         LIMIT 1
       `.catch(() => []),
       sql`SELECT * FROM monthly_income_summary ORDER BY year ASC, month ASC`.catch(() => []),
@@ -49,8 +49,8 @@ router.get('/analytics', async (req, res) => {
                EXTRACT(month FROM created_at) AS month,
                category,
                sum(amount) AS total_amount
-        FROM expenses
-        WHERE status = 'APPROVED' AND school_id IS NULL
+        FROM public.company_expenses
+        WHERE status = 'APPROVED'
         GROUP BY 1, 2, 3
         ORDER BY year ASC, month ASC
       `.catch(() => []),
@@ -58,8 +58,8 @@ router.get('/analytics', async (req, res) => {
         SELECT EXTRACT(year FROM created_at) AS year,
                EXTRACT(month FROM created_at) AS month,
                sum(amount) AS total_amount
-        FROM expenses
-        WHERE status = 'APPROVED' AND school_id IS NULL
+        FROM public.company_expenses
+        WHERE status = 'APPROVED'
         GROUP BY 1, 2
         ORDER BY year ASC, month ASC
       `.catch(() => []),
@@ -95,18 +95,17 @@ router.get('/expenses', async (req, res) => {
     const rows = await sql`
       SELECT e.*, l.journal_id AS books_journal_id, l.state AS books_state,
              p.journal_id AS books_payment_journal_id
-      FROM expenses e
+      FROM public.company_expenses e
       LEFT JOIN public.books_finance_links l ON l.source_type='expense' AND l.source_id=e.id AND l.component='accrual'
       LEFT JOIN public.books_finance_links p ON p.source_type='expense' AND p.source_id=e.id AND p.component='payment' AND p.state='posted'
-      WHERE e.school_id IS NULL
-        AND (${status || 'ALL'}='ALL' OR e.status=${status || 'ALL'})
+      WHERE (${status || 'ALL'}='ALL' OR e.status=${status || 'ALL'})
         AND (${category || 'ALL'}='ALL' OR e.category=${category || 'ALL'})
-      ORDER BY COALESCE(e.expense_date,(e.created_at AT TIME ZONE 'Asia/Kolkata')::date) DESC,e.created_at DESC
+      ORDER BY e.expense_date DESC, e.created_at DESC
     `;
     return sendResponse(res, 200, rows);
   } catch (err) {
     console.error('Error listing expenses:', err);
-    if (['42P01','42703'].includes(err.code)) return res.status(503).json({ error: 'Apply the Books finance connections migration before using expenses.' });
+    if (['42P01','42703'].includes(err.code)) return res.status(503).json({ error: 'Company expenses are temporarily unavailable.' });
     return res.status(500).json({ error: 'Failed to list expenses' });
   }
 });
@@ -119,8 +118,8 @@ router.post('/expenses', requireCrmWrite, async (req, res) => {
     }
     const transactionDate = booksDate(expense_date || new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }), 'Expense date');
     const [row] = await sql`
-      INSERT INTO expenses (title, description, amount, category, receipt_url, status, created_by_founder_id, expense_date)
-      VALUES (${title}, ${description || null}, ${amount}, ${category}, ${receipt_url || null}, 'PENDING', ${req.superAdmin.founderId || null}, ${transactionDate}::date)
+      INSERT INTO public.company_expenses (title, description, amount, category, receipt_url, created_by, created_by_founder_id, expense_date)
+      VALUES (${title}, ${description || null}, ${amount}, ${category}, ${receipt_url || null}, ${req.superAdmin.id}, ${req.superAdmin.founderId || null}, ${transactionDate}::date)
       RETURNING *
     `;
     return sendResponse(res, 201, row);
@@ -134,9 +133,10 @@ router.post('/expenses/:id/approve', requireFinanceApproval, async (req, res) =>
   try {
     const { id } = req.params;
     const [row] = await sql`
-      UPDATE expenses
-      SET status = 'APPROVED', approved_by_founder_id = ${req.superAdmin.founderId || null}, rejection_reason = NULL
-      WHERE id = ${id} AND school_id IS NULL AND status IN ('PENDING','APPROVED')
+      UPDATE public.company_expenses
+      SET status = 'APPROVED', approved_by = COALESCE(approved_by, ${req.superAdmin.id}),
+          approved_by_founder_id = COALESCE(approved_by_founder_id, ${req.superAdmin.founderId || null}), rejection_reason = NULL
+      WHERE id = ${id} AND status IN ('PENDING','APPROVED')
       RETURNING id
     `;
     if (!row) return res.status(409).json({ error: 'Expense is missing or has already been rejected' });
@@ -153,9 +153,10 @@ router.post('/expenses/:id/reject', requireFinanceApproval, async (req, res) => 
     const { reason } = req.body;
     if (!String(reason || '').trim()) return res.status(400).json({ error: 'A rejection reason is required' });
     const [row] = await sql`
-      UPDATE expenses
-      SET status = 'REJECTED', approved_by_founder_id = ${req.superAdmin.founderId || null}, rejection_reason = ${reason || null}
-      WHERE id = ${id} AND school_id IS NULL AND status='PENDING'
+      UPDATE public.company_expenses
+      SET status = 'REJECTED', approved_by = ${req.superAdmin.id},
+          approved_by_founder_id = ${req.superAdmin.founderId || null}, rejection_reason = ${reason}
+      WHERE id = ${id} AND status='PENDING'
       RETURNING id
     `;
     if (!row) return res.status(409).json({ error: 'Only pending expenses can be rejected' });
@@ -171,7 +172,7 @@ router.post('/expenses/:id/paid', requireFinanceApproval, async (req, res) => {
   try {
     const account = req.body.account_code || '1010';
     const row = await sql.begin(async tx => {
-      const [expense] = await tx`SELECT * FROM expenses WHERE id=${req.params.id}::uuid AND school_id IS NULL FOR UPDATE`;
+      const [expense] = await tx`SELECT * FROM public.company_expenses WHERE id=${req.params.id}::uuid FOR UPDATE`;
       if (!expense || expense.status !== 'APPROVED') throw Object.assign(new Error('Only approved expenses can be marked paid'), { status: 409 });
       if (expense.paid_at) {
         if (expense.paid_account !== account) throw Object.assign(new Error('Expense is already paid from a different account'), { status: 409 });
@@ -179,7 +180,7 @@ router.post('/expenses/:id/paid', requireFinanceApproval, async (req, res) => {
       }
       const [cash] = await tx`SELECT code FROM public.books_accounts WHERE code=${account} AND is_cash`;
       if (!cash) throw Object.assign(new Error('Choose a cash or bank account'), { status: 400 });
-      const [updated] = await tx`UPDATE expenses SET paid_at=now(),paid_account=${account} WHERE id=${expense.id} RETURNING *`;
+      const [updated] = await tx`UPDATE public.company_expenses SET paid_at=now(),paid_account=${account} WHERE id=${expense.id} RETURNING *`;
       return updated;
     });
     return sendResponse(res, 200, row);
@@ -197,7 +198,7 @@ router.post('/expenses/:id/receipt', requireCrmWrite, upload.single('file'), asy
     if (!sniffed || sniffed.mime !== req.file.mimetype) {
       return res.status(400).json({ error: 'Receipt must be a png, jpeg, or webp image' });
     }
-    const [expense] = await sql`SELECT id FROM expenses WHERE id = ${id}`;
+    const [expense] = await sql`SELECT id FROM public.company_expenses WHERE id = ${id}`;
     if (!expense) return res.status(404).json({ error: 'Expense not found' });
     const mimeType = sniffed.mime;
     const storagePath = `receipts/${id}.${sniffed.ext}`;
@@ -208,7 +209,7 @@ router.post('/expenses/:id/receipt', requireCrmWrite, upload.single('file'), asy
 
     if (uploadError) throw uploadError;
 
-    await sql`UPDATE expenses SET receipt_url = ${storagePath} WHERE id = ${id}`;
+    await sql`UPDATE public.company_expenses SET receipt_url = ${storagePath} WHERE id = ${id}`;
 
     return sendResponse(res, 200, { success: true, path: storagePath });
   } catch (err) {
@@ -222,7 +223,7 @@ router.get('/expenses/:id/receipt-url', async (req, res) => {
     const { id } = req.params;
     const expires = parseInt(req.query.expires) || 3600;
 
-    const [expense] = await sql`SELECT receipt_url FROM expenses WHERE id = ${id}`;
+    const [expense] = await sql`SELECT receipt_url FROM public.company_expenses WHERE id = ${id}`;
     if (!expense || !expense.receipt_url) {
       return sendResponse(res, 200, { signedUrl: null });
     }
@@ -503,71 +504,33 @@ router.patch('/business-units/:id', requireCrmWrite, async (req, res) => {
 // NOTIFICATIONS
 // ==========================================
 
-function notificationActor(req) {
-  const actor = req.superAdmin;
-  return {
-    platform: actor?.isSuperAdmin === true,
-    userId: actor?.id || null,
-    founderId: actor?.founderId || null,
-  };
-}
-
-function ownsNotification(scope, row) {
-  if (!row) return false;
-  if (scope.platform) return true;
-  if (scope.userId && row.user_id === scope.userId) return true;
-  if (scope.founderId && row.founder_id === scope.founderId) return true;
-  return false;
-}
-
-async function ownedNotification(req, id) {
-  const scope = notificationActor(req);
-  const [row] = await sql`
-    SELECT id, user_id, founder_id
-    FROM notifications
-    WHERE id = ${id}
-    LIMIT 1
+function companyNotificationScope(req) {
+  const { id, authUserId } = req.user;
+  return sql`
+    to_jsonb(n)->>'school_id' IS NULL
+    AND to_jsonb(n)->>'deleted_at' IS NULL
+    AND (
+      n.user_id = ${id}
+      OR n.user_id = ${authUserId || null}
+      OR EXISTS (
+        SELECT 1 FROM founders f
+        WHERE f.id::text = to_jsonb(n)->>'founder_id'
+          AND f.is_active
+          AND (f.user_id = ${id} OR f.user_id = ${authUserId || null})
+      )
+    )
   `;
-  if (!ownsNotification(scope, row)) return null;
-  return row;
 }
 
 router.get('/notifications', async (req, res) => {
   try {
-    const scope = notificationActor(req);
-    let rows;
-    if (!scope.platform) {
-      rows = await sql`
-        SELECT id, user_id, founder_id, title, body, type, read_at, created_at
-        FROM notifications
-        WHERE user_id = ${scope.userId}
-           OR (${scope.founderId}::uuid IS NOT NULL AND founder_id = ${scope.founderId})
-        ORDER BY created_at DESC LIMIT 200
-      `;
-    } else {
-      const { user_id, founder_id } = req.query;
-      if (founder_id) {
-        rows = await sql`
-          SELECT id, user_id, founder_id, title, body, type, read_at, created_at
-          FROM notifications
-          WHERE user_id = ${user_id} OR founder_id = ${founder_id}
-          ORDER BY created_at DESC LIMIT 200
-        `;
-      } else if (user_id) {
-        rows = await sql`
-          SELECT id, user_id, founder_id, title, body, type, read_at, created_at
-          FROM notifications
-          WHERE user_id = ${user_id}
-          ORDER BY created_at DESC LIMIT 200
-        `;
-      } else {
-        rows = await sql`
-          SELECT id, user_id, founder_id, title, body, type, read_at, created_at
-          FROM notifications
-          ORDER BY created_at DESC LIMIT 200
-        `;
-      }
-    }
+    const rows = await sql`
+      SELECT n.id, n.user_id, to_jsonb(n)->>'founder_id' AS founder_id, n.title, n.body,
+             to_jsonb(n)->>'type' AS type, n.read_at, n.created_at
+      FROM notifications n
+      WHERE ${companyNotificationScope(req)}
+      ORDER BY n.created_at DESC LIMIT 200
+    `;
     return sendResponse(res, 200, rows);
   } catch (err) {
     console.error('Error listing notifications:', err);
@@ -577,69 +540,45 @@ router.get('/notifications', async (req, res) => {
 
 router.get('/notifications/unread-count', async (req, res) => {
   try {
-    const scope = notificationActor(req);
-    let result;
-    if (!scope.platform) {
-      [result] = await sql`
-        SELECT COUNT(*) AS count FROM notifications
-        WHERE read_at IS NULL
-          AND (
-            user_id = ${scope.userId}
-            OR (${scope.founderId}::uuid IS NOT NULL AND founder_id = ${scope.founderId})
-          )
-      `;
-    } else {
-      const { user_id, founder_id } = req.query;
-      if (founder_id) {
-        [result] = await sql`
-          SELECT COUNT(*) AS count FROM notifications
-          WHERE read_at IS NULL AND (user_id = ${user_id} OR founder_id = ${founder_id})
-        `;
-      } else if (user_id) {
-        [result] = await sql`
-          SELECT COUNT(*) AS count FROM notifications
-          WHERE read_at IS NULL AND user_id = ${user_id}
-        `;
-      } else {
-        [result] = await sql`SELECT COUNT(*) AS count FROM notifications WHERE read_at IS NULL`;
-      }
-    }
-    return sendResponse(res, 200, { count: parseInt(result.count) || 0 });
+    const [row] = await sql`
+      SELECT COUNT(*)::int AS count FROM notifications n
+      WHERE ${companyNotificationScope(req)} AND n.read_at IS NULL
+    `;
+    return sendResponse(res, 200, { count: row.count });
   } catch (err) {
     console.error('Error getting unread count:', err);
     return res.status(500).json({ error: 'Failed to get unread notification count' });
   }
 });
 
-router.patch('/notifications/:id/read', async (req, res) => {
-  try {
-    const row = await ownedNotification(req, req.params.id);
-    if (!row) return res.status(404).json({ error: 'Notification not found' });
-    await sql`UPDATE notifications SET read_at = NOW() WHERE id = ${row.id}`;
-    return sendResponse(res, 200, { success: true });
-  } catch (err) {
-    console.error('Error marking notification read:', err);
-    return res.status(500).json({ error: 'Failed to mark notification read' });
-  }
-});
+function updateCompanyNotification(read) {
+  return async (req, res) => {
+    try {
+      const [row] = await sql`
+        UPDATE notifications n SET read_at = ${read ? sql`COALESCE(n.read_at, NOW())` : sql`NULL`}
+        WHERE n.id = ${req.params.id} AND ${companyNotificationScope(req)}
+        RETURNING id
+      `;
+      if (!row) return res.status(404).json({ error: 'Notification not found' });
+      return sendResponse(res, 200, { success: true });
+    } catch (err) {
+      console.error('Error updating notification:', err);
+      return res.status(500).json({ error: 'Failed to update notification' });
+    }
+  };
+}
 
-router.patch('/notifications/:id/unread', async (req, res) => {
-  try {
-    const row = await ownedNotification(req, req.params.id);
-    if (!row) return res.status(404).json({ error: 'Notification not found' });
-    await sql`UPDATE notifications SET read_at = NULL WHERE id = ${row.id}`;
-    return sendResponse(res, 200, { success: true });
-  } catch (err) {
-    console.error('Error marking notification unread:', err);
-    return res.status(500).json({ error: 'Failed to mark notification unread' });
-  }
-});
+router.patch('/notifications/:id/read', updateCompanyNotification(true));
+router.patch('/notifications/:id/unread', updateCompanyNotification(false));
 
 router.delete('/notifications/:id', async (req, res) => {
   try {
-    const row = await ownedNotification(req, req.params.id);
+    const [row] = await sql`
+      DELETE FROM notifications n
+      WHERE n.id = ${req.params.id} AND ${companyNotificationScope(req)}
+      RETURNING id
+    `;
     if (!row) return res.status(404).json({ error: 'Notification not found' });
-    await sql`DELETE FROM notifications WHERE id = ${row.id}`;
     return sendResponse(res, 200, { success: true });
   } catch (err) {
     console.error('Error deleting notification:', err);

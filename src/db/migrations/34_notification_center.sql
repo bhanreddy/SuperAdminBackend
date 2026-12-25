@@ -132,7 +132,7 @@ BEGIN
     event_title := CASE r->>'kind' WHEN 'mention' THEN 'You were mentioned' WHEN 'dm' THEN 'New direct message' WHEN 'thread' THEN 'New thread reply' WHEN 'announcement' THEN 'New Connect announcement' ELSE 'New Connect message' END;
     path := '/connect'; school := NULL; perm := NULL;
   ELSIF TG_TABLE_NAME='notifications' THEN
-    IF TG_OP='UPDATE' THEN RETURN NEW; END IF;
+    IF TG_OP='UPDATE' OR r->>'school_id' IS NOT NULL OR r->>'deleted_at' IS NOT NULL THEN RETURN NEW; END IF;
     SELECT COALESCE(jsonb_agg(u.id),'[]'::jsonb) INTO users FROM internal_users u
       WHERE u.id::text=r->>'user_id' OR u.auth_user_id::text=r->>'user_id'
       OR EXISTS(SELECT 1 FROM founders f WHERE f.id::text=r->>'founder_id' AND (f.user_id=u.id OR f.user_id=u.auth_user_id));
@@ -174,6 +174,7 @@ DO $$ DECLARE cfg text[]; BEGIN
     ['crm_tasks','sales','','','Sales task'],
     ['school_intake_requests','sales','','','School intake'],
     ['expenses','approvals','','/console/expenses','Expense'],
+    ['company_expenses','approvals','','/console/expenses','Expense'],
     ['collections','approvals','','/console/collections','Collection'],
     ['sprint_tasks','assignments','','/console/sprint','Sprint task'],
     ['learning_content_requests','curriculum','curriculum.read','','Content request'],
@@ -200,6 +201,7 @@ CREATE FUNCTION superadmin_notification_mirror_source_read() RETURNS trigger LAN
 SET search_path=pg_catalog,public AS $$
 DECLARE event_id_value uuid; BEGIN
  IF NEW.read_at IS NOT DISTINCT FROM OLD.read_at THEN RETURN NEW; END IF;
+ IF TG_TABLE_NAME='notifications' AND (to_jsonb(NEW)->>'school_id' IS NOT NULL OR to_jsonb(NEW)->>'deleted_at' IS NOT NULL) THEN RETURN NEW; END IF;
  UPDATE superadmin_notification_events SET mirror_read_at=NEW.read_at
  WHERE source_key=TG_TABLE_SCHEMA||'.'||TG_TABLE_NAME||':'||NEW.id::text||':insert'
  AND jsonb_array_length(audience->'user_ids')=1
@@ -219,7 +221,8 @@ DECLARE source text; source_id uuid; BEGIN
   IF source LIKE 'public.collaboration_notifications:%' THEN
    UPDATE collaboration_notifications SET read_at=NEW.read_at WHERE id=source_id AND user_id=NEW.user_id;
   ELSE
-   UPDATE notifications SET read_at=NEW.read_at WHERE id=source_id;
+   UPDATE notifications n SET read_at=NEW.read_at WHERE n.id=source_id
+    AND to_jsonb(n)->>'school_id' IS NULL AND to_jsonb(n)->>'deleted_at' IS NULL;
   END IF;
   UPDATE superadmin_notification_events SET mirror_read_at=NEW.read_at WHERE id=NEW.event_id;
  END IF;
@@ -254,11 +257,14 @@ DO $$ BEGIN
     jsonb_build_object('mode','direct','user_ids',jsonb_agg(DISTINCT u.id)),COALESCE(n.created_at,now()),now()
   FROM notifications n JOIN internal_users u ON u.id=n.user_id OR u.auth_user_id=n.user_id
    OR EXISTS(SELECT 1 FROM founders f WHERE f.id::text=to_jsonb(n)->>'founder_id' AND (f.user_id=u.id OR f.user_id=u.auth_user_id))
+  WHERE to_jsonb(n)->>'school_id' IS NULL AND to_jsonb(n)->>'deleted_at' IS NULL
   GROUP BY n.id,n.title,n.body,n.created_at ON CONFLICT(source_key) DO NOTHING;
   INSERT INTO superadmin_notification_inbox(event_id,user_id,created_at,read_at)
   SELECT e.id,u.id,e.created_at,n.read_at FROM superadmin_notification_events e
   JOIN notifications n ON e.source_key='public.notifications:'||n.id::text||':insert'
-  JOIN internal_users u ON (e.audience->'user_ids') ? u.id::text ON CONFLICT(event_id,user_id) DO NOTHING;
+  JOIN internal_users u ON (e.audience->'user_ids') ? u.id::text
+  WHERE to_jsonb(n)->>'school_id' IS NULL AND to_jsonb(n)->>'deleted_at' IS NULL
+  ON CONFLICT(event_id,user_id) DO NOTHING;
  END IF;
 END $$;
 

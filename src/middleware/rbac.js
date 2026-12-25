@@ -3,7 +3,7 @@ const sql = require('../config/db');
 const config = require('../config/env');
 const { schoolSupabaseAdmin } = require('../config/supabase');
 const { ROLES, TASK_WORKSPACE_ROLES, getEffectivePermissions } = require('../config/rbac');
-const { resolveRequestActor } = require('../services/directoryAuth');
+const { isSchoolAuthIdentity, resolveRequestActor } = require('../services/directoryAuth');
 
 function getJwtSecret() {
   return (
@@ -91,12 +91,15 @@ async function authenticateUser(req, res, next) {
     if (userId === ZERO_UUID) {
       return res.status(401).json({ error: 'Token is missing a valid user identity' });
     }
+    if (payload.tokenSource === 'supabase' && await isSchoolAuthIdentity(sql, userId)) {
+      return res.status(403).json({ error: 'Sign in with your SuperAdmin account' });
+    }
 
     let userRow = null;
     try {
       [userRow] = await sql`
         SELECT id, auth_user_id, employee_id, full_name, email, phone, role, status,
-               manager_id, territory, token_version,
+               manager_id, territory, token_version, to_jsonb(internal_users)->>'password_hash' IS NOT NULL AS has_platform_password,
                COALESCE((to_jsonb(internal_users)->>'must_change_password')::boolean,false) AS must_change_password
         FROM internal_users
         WHERE id = ${userId}
@@ -110,7 +113,12 @@ async function authenticateUser(req, res, next) {
     }
 
     if (userRow) {
-      if([ROLES.CA,ROLES.CA_LEAD].includes(userRow.role)&&payload.tokenSource!=='internal')return res.status(401).json({error:'Use your CA account login'});
+      if ([ROLES.CA, ROLES.CA_LEAD].includes(userRow.role) && payload.tokenSource !== 'internal') {
+        return res.status(401).json({ error: 'Use your CA account login' });
+      }
+      if (payload.tokenSource === 'supabase' && userRow.has_platform_password) {
+        return res.status(403).json({ error: 'Sign in with your SuperAdmin account' });
+      }
       if (userRow.status !== 'ACTIVE') {
         return res.status(401).json({
           error: `Access denied. Account is ${String(userRow.status).toLowerCase()}. Please contact an administrator.`,
@@ -147,6 +155,7 @@ async function authenticateUser(req, res, next) {
       const assignedSchoolIds = TASK_WORKSPACE_ROLES.has(normRole) || [ROLES.CA,ROLES.CA_LEAD].includes(normRole)
         ? [] : await loadSchoolScope(userRow.id, isFounder);
 
+      req.authenticatedTokenVersion = Number(userRow.token_version);
       req.user = {
         id: userRow.id,
         authUserId: userRow.auth_user_id,

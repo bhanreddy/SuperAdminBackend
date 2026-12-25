@@ -2,9 +2,9 @@ const { ensure } = require("./domain");
 const sources = [
   {
     kind: "expense",
-    table: "expenses",
+    table: "company_expenses",
     label: "Operating expenses",
-    eligible: "status='APPROVED' AND school_id IS NULL",
+    eligible: "status='APPROVED'",
     component: "accrual",
     amount: "amount",
   },

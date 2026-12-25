@@ -31,9 +31,9 @@ function signAccessToken(user, sessionId) {
   );
 }
 
-async function createSession(user, { ipAddress = null, userAgent = null } = {}) {
+async function createSession(user, { ipAddress = null, userAgent = null } = {}, db = sql) {
   const refreshToken = crypto.randomBytes(48).toString('base64url');
-  const [session] = await sql`
+  const [session] = await db`
     INSERT INTO internal_user_sessions (
       user_id, refresh_token_hash, expires_at, created_ip, user_agent
     ) VALUES (
@@ -105,8 +105,8 @@ async function revokeSession(sessionId, userId) {
   `;
 }
 
-async function revokeAllUserSessions(userId) {
-  await sql`
+async function revokeAllUserSessions(userId, db = sql) {
+  await db`
     UPDATE internal_user_sessions
     SET revoked_at = COALESCE(revoked_at, NOW())
     WHERE user_id = ${userId} AND revoked_at IS NULL

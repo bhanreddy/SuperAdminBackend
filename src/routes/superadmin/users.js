@@ -1,6 +1,5 @@
 const express = require('express');
 const sql = require('../../config/db');
-const { schoolSupabaseAdmin } = require('../../config/supabase');
 const { sendResponse } = require('../../utils/apiResponse');
 const { authenticateUser, requirePermission, requireAnyPermission } = require('../../middleware/rbac');
 const {
@@ -611,6 +610,9 @@ router.post('/', requirePermission(PERMISSIONS.USERS_CREATE), async (req, res) =
     const normEmployeeId = employee_id.trim().toUpperCase();
     const normRole = normalizeRole(role);
     if (!isKnownRole(normRole)) return res.status(400).json({ error: 'Unknown role' });
+    if (isRootRole(normRole) && !req.user.isFounder) {
+      return res.status(403).json({ error: 'Only a Founder or Super Admin can create a platform administrator' });
+    }
     if (TASK_WORKSPACE_ROLES.has(normRole) && (territory || assigned_schools?.length)) {
       return res.status(400).json({ error: 'Task workspace roles use product access instead of territory or school assignments' });
     }
@@ -647,31 +649,18 @@ router.post('/', requirePermission(PERMISSIONS.USERS_CREATE), async (req, res) =
       return res.status(409).json({ error: 'An account with this employee ID already exists' });
     }
 
-    const pwdHash = hashPassword(password);
-
-    // Create Supabase Auth user if available
-    let authUserId = null;
-    try {
-      const { data: authData, error: authErr } = await schoolSupabaseAdmin.auth.admin.createUser({
-        email: normEmail,
-        password,
-        email_confirm: true,
-        user_metadata: { full_name, employee_id: normEmployeeId, role: normRole, job_title: job_title || null },
-      });
-      if (!authErr && authData?.user) {
-        authUserId = authData.user.id;
-      }
-    } catch (e) {
-      console.warn('[users.create] Supabase auth user create notice:', e.message);
+    if (isRootRole(normRole)) {
+      const [shared] = await sql`SELECT id FROM auth.users WHERE LOWER(TRIM(email)) = ${normEmail} LIMIT 1`;
+      if (shared) return res.status(409).json({ error: 'This email already belongs to the shared sign-in directory. Use a separate work email.' });
     }
 
     const [newUser] = await sql`
       INSERT INTO internal_users (
-        auth_user_id, full_name, employee_id, email, phone, password_hash,
+        full_name, employee_id, email, phone, password_hash,
         role, job_title, manager_id, territory, status, created_by
       ) VALUES (
-        ${authUserId}, ${full_name.trim()}, ${normEmployeeId}, ${normEmail},
-        ${phone || null}, ${pwdHash}, ${normRole}, ${job_title?.trim() || null}, ${manager_id || null},
+        ${full_name.trim()}, ${normEmployeeId}, ${normEmail},
+        ${phone || null}, ${hashPassword(password)}, ${normRole}, ${job_title?.trim() || null}, ${manager_id || null},
         ${territory || null}, ${status}, ${req.user.id}
       )
       RETURNING id, employee_id, full_name, email, phone, role, job_title, manager_id, territory, status, created_at
@@ -759,6 +748,9 @@ router.patch('/:id', requirePermission(PERMISSIONS.USERS_MANAGE), async (req, re
     const updatedFullName = updates.full_name !== undefined ? updates.full_name : existing.full_name;
     const updatedPhone = updates.phone !== undefined ? updates.phone : existing.phone;
     const updatedRole = updates.role !== undefined ? updates.role : existing.role;
+    if (!req.user.isFounder && (isRootRole(existing.role) || isRootRole(updatedRole))) {
+      return res.status(403).json({ error: 'Only a Founder or Super Admin can manage platform administrators' });
+    }
     if (TASK_WORKSPACE_ROLES.has(updatedRole)) {
       if (territory) return res.status(400).json({ error: 'Task workspace roles cannot have a sales territory' });
       if (updatedRole !== existing.role) updates.territory = null;
@@ -872,40 +864,40 @@ router.patch('/:id', requirePermission(PERMISSIONS.USERS_MANAGE), async (req, re
 router.post('/:id/reset-password', requirePermission(PERMISSIONS.USERS_MANAGE), async (req, res) => {
   try {
     const { id } = req.params;
-    const { new_password } = req.body;
+    const { new_password } = req.body || {};
 
-    if (!new_password || new_password.length < 8) {
-      return res.status(400).json({ error: 'New password must be at least 8 characters' });
+    if (!UUID_RE.test(id) || typeof new_password !== 'string' || new_password.length < 8 || new_password.length > 256) {
+      return res.status(400).json({ error: 'A valid user and a password of 8–256 characters are required' });
     }
 
-    const [user] = await sql`SELECT id, auth_user_id, employee_id, email,role FROM internal_users WHERE id = ${id} LIMIT 1`;
-    if (!user) return res.status(404).json({ error: 'User not found' });
-
-    if([ROLES.CA,ROLES.CA_LEAD].includes(user.role))return res.status(400).json({error:'Reset the CA temporary password from Books → CA access.'});
-    const newHash = hashPassword(new_password);
-    await sql`
-      UPDATE internal_users
-      SET password_hash = ${newHash}, updated_at = NOW()
-      WHERE id = ${id}
-    `;
-
-    try {
-      await schoolSupabaseAdmin.auth.admin.updateUserById(user.auth_user_id || id, { password: new_password });
-    } catch {
-      // ignore
-    }
+    const outcome = await sql.begin(async (tx) => {
+      const [target] = await tx`SELECT id, employee_id, role, manager_id FROM internal_users WHERE id = ${id} FOR UPDATE`;
+      if (!target) return { status: 404, error: 'User not found' };
+      if ([ROLES.CA, ROLES.CA_LEAD].includes(target.role)) {
+        return { status: 400, error: 'Reset the CA temporary password from Books → CA access.' };
+      }
+      if (!req.user.isFounder && (target.manager_id !== req.user.id || !canManageRole(req.user.role, target.role))) {
+        return { status: 403, error: 'Only a reporting manager can reset this team member’s password' };
+      }
+      await tx`
+        UPDATE internal_users SET password_hash = ${hashPassword(new_password)}, token_version = token_version + 1,
+              updated_at = NOW()
+        WHERE id = ${id}
+      `;
+      await revokeAllUserSessions(id, tx);
+      return { target };
+    });
+    if (outcome.error) return res.status(outcome.status).json({ error: outcome.error });
 
     await logAudit({
       userId: req.user.id,
       action: 'PASSWORD_RESET',
       entity: 'USER',
       entityId: id,
-      details: { targetEmployeeId: user.employee_id, resetByAdmin: true },
+      details: { targetEmployeeId: outcome.target.employee_id, resetByAdmin: true },
       ipAddress: req.ip,
       userAgent: req.headers['user-agent'],
     });
-
-    await revokeAllUserSessions(id);
 
     return sendResponse(res, 200, { success: true, message: 'Password has been reset successfully' });
   } catch (err) {

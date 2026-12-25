@@ -1,6 +1,5 @@
 const express = require('express');
 const sql = require('../../config/db');
-const { schoolSupabaseAdmin } = require('../../config/supabase');
 const { sendResponse } = require('../../utils/apiResponse');
 const { verifySuperAdminMiddleware } = require('../../middleware/verifySuperAdmin');
 
@@ -24,6 +23,11 @@ router.get('/verify', verifySuperAdminMiddleware, async (req, res) => {
       SELECT id, email, full_name, is_active, created_at, last_login, created_by
       FROM super_admins
       WHERE id = ${req.superAdmin.id}
+      UNION ALL
+      SELECT id, email, full_name, status = 'ACTIVE', created_at, last_login, created_by
+      FROM internal_users
+      WHERE id = ${req.superAdmin.id} AND role = 'SUPER_ADMIN' AND status = 'ACTIVE'
+        AND NOT EXISTS (SELECT 1 FROM super_admins WHERE id = ${req.superAdmin.id})
     `;
 
     if (!adminData) {

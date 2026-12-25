@@ -150,7 +150,13 @@ BEGIN
  RETURN NEW;
 END $$;
 DROP TRIGGER IF EXISTS books_connect_expenses ON public.expenses;
-CREATE TRIGGER books_connect_expenses AFTER INSERT OR UPDATE OR DELETE ON public.expenses FOR EACH ROW EXECUTE FUNCTION public.books_finance_source_trigger('expense');
+DO $$
+BEGIN
+ IF to_regclass('public.company_expenses') IS NULL THEN
+  CREATE TRIGGER books_connect_expenses AFTER INSERT OR UPDATE OR DELETE ON public.expenses
+   FOR EACH ROW EXECUTE FUNCTION public.books_finance_source_trigger('expense');
+ END IF;
+END $$;
 DROP TRIGGER IF EXISTS books_connect_collections ON public.collections;
 CREATE TRIGGER books_connect_collections AFTER INSERT OR UPDATE OR DELETE ON public.collections FOR EACH ROW EXECUTE FUNCTION public.books_finance_source_trigger('collection');
 DROP TRIGGER IF EXISTS books_connect_billing ON public.billing_documents;

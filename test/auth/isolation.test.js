@@ -9,6 +9,7 @@ const { PGlite } = require('@electric-sql/pglite');
 const { PGLiteSocketServer } = require('@electric-sql/pglite-socket');
 const request = require('supertest');
 const sharp = require('sharp');
+const { hashPassword } = require('../../src/utils/passwords');
 const SECRET = 'phase8-isolated-auth-test-secret-only';
 const ids = { employee: '10000000-0000-4000-8000-000000000001', founder: '10000000-0000-4000-8000-000000000002', stranger: '10000000-0000-4000-8000-000000000003' };
 let db, socket, sql, app, employee, session, createSession;
@@ -49,6 +50,84 @@ test('authentication forms reject malformed values before credential processing'
   for (const newPassword of [null, [], { length: 12 }, 'short', 'a'.repeat(257)]) {
     assert.equal((await request(app).post('/api/super-admin/auth/change-password').set('Authorization', `Bearer ${session.access_token}`).send({ newPassword })).status, 400);
   }
+});
+test('an internal technical account can change its password and previous sessions are revoked', async () => {
+  const email = 'technical@example.invalid';
+  const original = 'Local test password 1234';
+  const newPassword = 'Replacement password 5678';
+  await sql`
+    INSERT INTO internal_users(employee_id, full_name, email, role, password_hash)
+    VALUES ('QA-TECH', 'Technical Employee', ${email}, 'SOFTWARE_ENGINEER', ${hashPassword(original)})
+  `;
+  const authPath = '/api/super-admin/auth';
+  const login = (password) => request(app).post(authPath + '/login').send({ identifier: email, password });
+  const first = await login(original).expect(200);
+  const second = await login(original).expect(200);
+  const change = (currentPassword) => request(app).post(authPath + '/change-password')
+    .set('Authorization', `Bearer ${first.body.session.access_token}`)
+    .send({ currentPassword, newPassword });
+
+  await sql`UPDATE internal_user_sessions SET created_at = now() - interval '10 minutes'
+    WHERE id = ${jwt.decode(first.body.session.access_token).sid}`;
+  await change().expect(400);
+  await change('Wrong password').expect(403);
+  await login(original).expect(200);
+  await change(original).expect(200);
+  await login(original).expect(401);
+  await login(newPassword).expect(200);
+  for (const prior of [first, second]) {
+    await get(authPath + '/me', prior.body.session.access_token).expect(401);
+    await request(app).post(authPath + '/refresh').send({ refresh_token: prior.body.session.refresh_token }).expect(401);
+  }
+  await get(authPath + '/me').expect(200);
+});
+
+test('a legacy client can change only its platform password immediately after a fresh sign-in', async () => {
+  const email = 'legacy-client@example.invalid';
+  const oldPassword = 'Legacy Client Password 123';
+  const newPassword = 'Legacy Client Password 456';
+  await sql`
+    INSERT INTO internal_users(employee_id,full_name,email,role,password_hash)
+    VALUES ('LEGACY-CLIENT','Legacy Client',${email},'QA',${hashPassword(oldPassword)})
+  `;
+  const path = '/api/super-admin/auth';
+  const login = (password) => request(app).post(path + '/login').send({ identifier: email, password });
+  const current = await login(oldPassword).expect(200);
+  await request(app).post(path + '/change-password')
+    .set('Authorization', `Bearer ${current.body.session.access_token}`)
+    .send({ newPassword }).expect(200);
+  await login(oldPassword).expect(401);
+  await login(newPassword).expect(200);
+});
+test('a shared school account changes its SuperAdmin password without touching the provider', async () => {
+  const email = 'linked@example.invalid';
+  const oldPassword = 'Provider Test Password 1234';
+  const newPassword = 'Provider Test Password 5678';
+  const externalId = '10000000-0000-4000-8000-000000000004';
+  const provider = require('../../src/config/supabase');
+  let providerCalls = 0;
+  provider.schoolSupabaseAdmin.auth.admin = {
+    updateUserById: async () => { providerCalls++; return { error: { status: 503 } }; },
+  };
+  // No shared directory service is needed to verify the new platform password.
+  await sql`CREATE TABLE IF NOT EXISTS public.users(id uuid PRIMARY KEY, school_id int NOT NULL)`;
+  await sql`INSERT INTO public.users(id, school_id) VALUES (${externalId}, 101)`;
+  await sql`
+    INSERT INTO internal_users(auth_user_id, employee_id, full_name, email, role, password_hash)
+    VALUES (${externalId}, 'QA-LINKED', 'Linked Employee', ${email}, 'QA', ${hashPassword(oldPassword)})
+  `;
+  const authPath = '/api/super-admin/auth';
+  const login = (password) => request(app).post(authPath + '/login').send({ identifier: email, password });
+  const active = await login(oldPassword).expect(200);
+  await request(app).post(authPath + '/change-password')
+    .set('Authorization', `Bearer ${active.body.session.access_token}`)
+    .send({ currentPassword: oldPassword, newPassword })
+    .expect(200);
+  await get(authPath + '/me', active.body.session.access_token).expect(401);
+  await login(oldPassword).expect(401);
+  await login(newPassword).expect(200);
+  assert.equal(providerCalls, 0);
+  assert.equal((await sql`SELECT school_id FROM public.users WHERE id = ${externalId}`)[0].school_id, 101);
 });
 test('account photos are normalized, stored, and available only to their owner', async () => {
   const photoPath = '/api/super-admin/auth/me/photo';

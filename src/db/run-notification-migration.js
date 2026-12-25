@@ -29,19 +29,19 @@ async function migrate(sql, name = "34_notification_center.sql") {
 if (require.main === module) {
   if (!process.argv.includes("--apply"))
     console.log(
-      "Run npm run migrate:notifications -- --apply against the control-plane SCHOOL_DATABASE_URL after reviewing migration 34.",
+      "Run npm run migrate:notifications -- --apply against the control-plane SCHOOL_DATABASE_URL after reviewing migrations 34 and 45.",
     );
   else {
     const sql = require("../config/db");
     const target = process.argv.includes("--crm")
       ? require("../config/crmDb")
       : sql;
-    migrate(
-      target,
-      process.argv.includes("--crm")
-        ? "35_notification_crm_outbox.sql"
-        : "34_notification_center.sql",
-    )
+    const migrations = process.argv.includes("--crm")
+      ? ["35_notification_crm_outbox.sql"]
+      : ["34_notification_center.sql", "45_school_notification_boundary.sql"];
+    (async () => {
+      for (const name of migrations) await migrate(target, name);
+    })()
       .catch((e) => {
         console.error("Notification migration failed:", e.message);
         process.exitCode = 1;

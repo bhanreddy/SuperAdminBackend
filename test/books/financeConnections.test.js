@@ -11,6 +11,7 @@ const {
   createFinanceConnections,
 } = require("../../src/services/books/financeConnections");
 let db, server, sql, books;
+const actorId = "00000000-0000-4000-8000-000000000001";
 const migration = (file) =>
   fs.readFileSync(
     path.join(__dirname, "../../src/db/migrations", file),
@@ -61,13 +62,20 @@ test.before(async () => {
   await apply("26_books.sql");
   await apply("27_books_workflows.sql");
 
-  await sql.unsafe(`CREATE TABLE expenses(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),title text,description text,school_id int,amount numeric(12,2),category text,status text,receipt_url text,created_at timestamptz DEFAULT now());
+  await sql.unsafe(`CREATE TABLE expenses(
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(), title text NOT NULL, description text, school_id int,
+    amount numeric(12,2) NOT NULL CHECK (amount > 0), category text NOT NULL, status text NOT NULL DEFAULT 'pending'
+      CHECK (status IN ('pending', 'approved', 'paid')), receipt_url text, created_by uuid NOT NULL,
+    approved_by uuid, created_by_founder_id uuid, approved_by_founder_id uuid, rejection_reason text,
+    created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
+  );
     CREATE TABLE collections(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),amount numeric(12,2),status text,payment_mode text,month int,year int,notes text,created_at timestamptz DEFAULT now());
     CREATE TABLE billing_documents(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),document_type text,document_number text,status text,total_amount numeric(12,2),taxable_value numeric(12,2),client_legal_name text,issued_at timestamptz,cgst_amount numeric,sgst_amount numeric,igst_amount numeric);
     CREATE TABLE payroll_runs(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),employee_id uuid DEFAULT gen_random_uuid(),payroll_year int,payroll_month int,gross_pay numeric,net_pay numeric,pf_deduction numeric,esi_deduction numeric,other_deductions numeric,status text,paid_at timestamptz);`);
   await apply("30_books_finance_connections.sql");
   await apply("32_books_statements.sql");
   await apply("36_books_bank_matching.sql");
+  await apply("44_company_expenses.sql");
   books = createBooksService(sql);
 });
 test.after(async () => {
@@ -81,37 +89,42 @@ test("expense approval accrues, repeated approval and receipt edits do not dupli
     cash = await balance("1010"),
     payable = await balance("2050");
   const [e] =
-    await sql`INSERT INTO expenses(title,amount,category,status) VALUES('Cloud hosting',120.55,'HOSTING','PENDING') RETURNING *`;
+    await sql`INSERT INTO company_expenses(created_by,expense_date,title,amount,category,status) VALUES(${actorId},CURRENT_DATE,'Cloud hosting',120.55,'HOSTING','PENDING') RETURNING *`;
   assert.equal(await journalCount(), before);
-  await sql`UPDATE expenses SET status='APPROVED' WHERE id=${e.id}`;
+  await sql`UPDATE company_expenses SET status='APPROVED' WHERE id=${e.id}`;
   assert.equal(await balance("5000"), cost + 12055);
   assert.equal(await balance("2050"), payable - 12055);
   assert.equal(await balance("1010"), cash);
-  await sql`UPDATE expenses SET status='APPROVED',receipt_url='receipt.jpg' WHERE id=${e.id}`;
+  await sql`UPDATE company_expenses SET status='APPROVED',receipt_url='receipt.jpg' WHERE id=${e.id}`;
   assert.equal(await journalCount(), before + 1);
-  await sql`UPDATE expenses SET paid_at=now(),paid_account='1010' WHERE id=${e.id}`;
+  await sql`UPDATE company_expenses SET paid_at=now(),paid_account='1010' WHERE id=${e.id}`;
   assert.equal(await balance("2050"), payable);
   assert.equal(await balance("1010"), cash - 12055);
   const after = await journalCount();
-  await sql`UPDATE expenses SET title=title WHERE id=${e.id}`;
+  await sql`UPDATE company_expenses SET title=title WHERE id=${e.id}`;
   assert.equal(await journalCount(), after);
   await assert.rejects(
-    sql.begin((tx) => tx`DELETE FROM expenses WHERE id=${e.id}`),
+    sql.begin((tx) => tx`DELETE FROM company_expenses WHERE id=${e.id}`),
     /reversed, not deleted/
   );
 });
 test("source corrections reverse immutable journals and school expenses never enter platform books", async () => {
   const before = await balance("5000");
   const [e] =
-    await sql`INSERT INTO expenses(title,amount,category,status) VALUES('Travel',10,'TRAVEL','APPROVED') RETURNING *`;
-  await sql`UPDATE expenses SET amount=12.34 WHERE id=${e.id}`;
+    await sql`INSERT INTO company_expenses(created_by,expense_date,title,amount,category,status) VALUES(${actorId},CURRENT_DATE,'Travel',10,'TRAVEL','APPROVED') RETURNING *`;
+  await sql`UPDATE company_expenses SET amount=12.34 WHERE id=${e.id}`;
   assert.equal(await balance("5000"), before + 1234);
-  await sql`UPDATE expenses SET status='REJECTED' WHERE id=${e.id}`;
+  await sql`UPDATE company_expenses SET status='REJECTED' WHERE id=${e.id}`;
   assert.equal(await balance("5000"), before);
-  await sql`UPDATE expenses SET status='APPROVED' WHERE id=${e.id}`;
+  await sql`UPDATE company_expenses SET status='APPROVED' WHERE id=${e.id}`;
   assert.equal(await balance("5000"), before + 1234);
   const count = await journalCount();
-  await sql`INSERT INTO expenses(title,amount,category,status,school_id) VALUES('School spend',99,'MISC','APPROVED',1)`;
+  const [schoolExpense] = await sql`
+    INSERT INTO expenses(created_by,title,amount,category,status,school_id)
+    VALUES(${actorId},'School spend',99,'MISC','approved',1) RETURNING id
+  `;
+  const [companyExpense] = await sql`SELECT id FROM company_expenses WHERE id=${schoolExpense.id}`;
+  assert.equal(companyExpense, undefined);
   assert.equal(await journalCount(), count);
 });
 test("collections post only on approval and rejection reverses both cash and revenue", async () => {
@@ -205,29 +218,33 @@ test("bad accounting rolls the source write back instead of leaving a disconnect
   await assert.rejects(
     sql.begin(
       (tx) =>
-        tx`INSERT INTO expenses(title,amount,category,status) VALUES('Negative',-1,'MISC','APPROVED')`
+        tx`INSERT INTO company_expenses(created_by,expense_date,title,amount,category,status) VALUES(${actorId},CURRENT_DATE,'Negative',-1,'MISC','APPROVED')`
     ),
-    /positive/
+    /company_expenses_amount_check/
   );
   const [row] =
-    await sql`SELECT count(*)::int AS n FROM expenses WHERE title='Negative'`;
+    await sql`SELECT count(*)::int AS n FROM company_expenses WHERE title='Negative'`;
   assert.equal(row.n, 0);
   assert.equal(await journalCount(), count);
 });
 test("migration is repeatable and historical import is explicit, bounded and idempotent", async () => {
   await sql.begin(async (tx) => {
-    await tx`ALTER TABLE expenses DISABLE TRIGGER books_connect_expenses`;
-    await tx`INSERT INTO expenses(title,amount,category,status) VALUES('Historical',77,'TOOLS','APPROVED')`;
-    await tx`ALTER TABLE expenses ENABLE TRIGGER books_connect_expenses`;
+    await tx`INSERT INTO expenses(id,created_by,expense_date,title,amount,category,status,receipt_url)
+      VALUES(${actorId},${actorId},'2026-10-28','Historical',77,'TOOLS','approved','receipts/historical.png')`;
   });
   await apply("30_books_finance_connections.sql");
+  const count = await journalCount();
+  await apply("44_company_expenses.sql");
+  await apply("44_company_expenses.sql");
   await apply("32_books_statements.sql");
+  assert.equal(await journalCount(), count);
+  const [history] = await sql`SELECT id, status, receipt_url FROM company_expenses WHERE id=${actorId}`;
+  assert.deepEqual(history, { id: actorId, status: "APPROVED", receipt_url: "receipts/historical.png" });
   const overview = await createFinanceConnections(sql).overview();
   assert.equal(
     overview.summary.find((x) => x.source_type === "expense").unlinked,
     1
   );
-  const count = await journalCount();
   await sql.begin(async (tx) => {
     const scoped = (...args) => tx(...args);
     scoped.json = (...args) => tx.json(...args);
@@ -336,9 +353,9 @@ test("a first receipt atomically connects its historical invoice before settling
 });
 test("historical import stops at 200 source rows and resumes without repeating entries", async () => {
   await sql.begin(async (tx) => {
-    await tx`ALTER TABLE expenses DISABLE TRIGGER books_connect_expenses`;
-    await tx`INSERT INTO expenses(id,title,amount,category,status,created_at) SELECT gen_random_uuid(),'History ' || n,1,'MISC','APPROVED',now() FROM generate_series(1,201) n`;
-    await tx`ALTER TABLE expenses ENABLE TRIGGER books_connect_expenses`;
+    await tx`ALTER TABLE company_expenses DISABLE TRIGGER books_connect_company_expenses`;
+    await tx`INSERT INTO company_expenses(created_by,expense_date,title,amount,category,status) SELECT ${actorId},CURRENT_DATE,'History ' || n,1,'MISC','APPROVED' FROM generate_series(1,201) n`;
+    await tx`ALTER TABLE company_expenses ENABLE TRIGGER books_connect_company_expenses`;
   });
   const imported = () =>
     sql.begin(async (tx) => {
@@ -364,7 +381,7 @@ test("historical import stops at 200 source rows and resumes without repeating e
 });
 test("expense source APIs persist dates, reject invalid transitions and clear payables once; summary matches Books", async () => {
   await sql.unsafe(
-    `ALTER TABLE expenses ADD COLUMN created_by_founder_id uuid, ADD COLUMN approved_by_founder_id uuid, ADD COLUMN rejection_reason text; ALTER TABLE collections ADD COLUMN business_unit_id uuid;`
+    `ALTER TABLE collections ADD COLUMN business_unit_id uuid;`
   );
   const mock = (relative, exports) => {
     const file = require.resolve(relative);
@@ -372,11 +389,23 @@ test("expense source APIs persist dates, reject invalid transitions and clear pa
   };
   mock("../../src/config/db", sql);
   mock("../../src/config/crmDb", sql);
-  mock("../../src/config/supabase", { schoolSupabaseAdmin: {} });
+  mock("../../src/config/supabase", {
+    schoolSupabaseAdmin: {
+      storage: {
+        from(bucket) {
+          assert.equal(bucket, "expense-receipts");
+          return {
+            upload: async () => ({ error: null }),
+            createSignedUrl: async (path) => ({ data: { signedUrl: `https://storage.test/${path}` } }),
+          };
+        },
+      },
+    },
+  });
   mock("../../src/middleware/verifySuperAdmin", {
     verifySuperAdminMiddleware: (req, res, next) => {
       req.superAdmin = {
-        id: "00000000-0000-4000-8000-000000000001",
+        id: actorId,
         isSuperAdmin: true,
       };
       next();
@@ -397,7 +426,20 @@ test("expense source APIs persist dates, reject invalid transitions and clear pa
     });
   assert.equal(created.status, 201);
   assert.equal(created.body.expense_date.slice(0, 10), "2026-10-28");
+  assert.equal(created.body.created_by, actorId);
+  assert.equal(created.body.status, "PENDING");
   const id = created.body.id;
+  const image = Buffer.from("89504e470d0a1a0a", "hex");
+  const receipt = await request(app).post(`/founder/expenses/${id}/receipt`)
+    .attach("file", image, { filename: "receipt.png", contentType: "image/png" });
+  assert.equal(receipt.status, 200);
+  assert.equal(receipt.body.path, `receipts/${id}.png`);
+  const signed = await request(app).get(`/founder/expenses/${id}/receipt-url`);
+  assert.equal(signed.body.signedUrl, `https://storage.test/receipts/${id}.png`);
+  const [schoolExpense] = await sql`SELECT id FROM expenses WHERE school_id IS NOT NULL LIMIT 1`;
+  const schoolReceipt = await request(app).post(`/founder/expenses/${schoolExpense.id}/receipt`)
+    .attach("file", image, { filename: "receipt.png", contentType: "image/png" });
+  assert.equal(schoolReceipt.status, 404);
   assert.equal(
     (
       await request(app)

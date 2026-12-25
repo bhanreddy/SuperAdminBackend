@@ -1,6 +1,6 @@
 const express = require('express');
 const sql = require('../../config/db');
-const { schoolSupabase, schoolSupabaseAdmin } = require('../../config/supabase');
+const { schoolSupabase } = require('../../config/supabase');
 const { sendResponse } = require('../../utils/apiResponse');
 const { authenticateUser } = require('../../middleware/rbac');
 const { ROLES, TASK_WORKSPACE_ROLES, getEffectivePermissions } = require('../../config/rbac');
@@ -13,9 +13,11 @@ const {
   revokeAllUserSessions,
 } = require('../../services/sessionService');
 const { allocateFounderEmployeeId } = require('../../services/founderSync');
+const { isSchoolAuthIdentity } = require('../../services/directoryAuth');
 const { getProfilePhoto, saveProfilePhoto } = require('./profilePhoto');
 
 const router = express.Router();
+const caRoles = [ROLES.CA, ROLES.CA_LEAD];
 
 router.get('/me/photo', authenticateUser, getProfilePhoto);
 router.put('/me/photo', authenticateUser, saveProfilePhoto);
@@ -122,24 +124,29 @@ router.post(['/login','/ca/login'], async (req, res) => {
       passwordValid = verifyPassword(password, user.password_hash);
     }
 
-    // Fallback or secondary check with Supabase Auth
-    if (!passwordValid && user.email && ![ROLES.CA,ROLES.CA_LEAD].includes(user.role)) {
+    // A dedicated legacy identity can bootstrap the local password once.
+    if (!passwordValid && !user.password_hash && user.email && user.auth_user_id &&
+        !caRoles.includes(user.role) && !await isSchoolAuthIdentity(sql, user.auth_user_id)) {
       try {
         const { data: sbData, error: sbErr } = await schoolSupabase.auth.signInWithPassword({
           email: user.email,
           password,
         });
-        if (!sbErr && sbData?.user) {
+        if (!sbErr && sbData?.user?.id === user.auth_user_id) {
           passwordValid = true;
           verifiedAuthUserId = sbData.user.id;
           // Update password hash locally for offline resilience
           const newHash = hashPassword(password);
           if (internalUser) {
-            await sql`
+            const [updated] = await sql`
               UPDATE internal_users
               SET password_hash = ${newHash}, auth_user_id = ${sbData.user.id}
               WHERE id = ${user.id}
+                AND token_version = ${user.token_version}
+                AND password_hash IS NOT DISTINCT FROM ${user.password_hash}
+              RETURNING id
             `;
+            if (!updated) return res.status(401).json({ error: 'Credentials changed. Please sign in again.' });
           }
         }
       } catch {
@@ -172,15 +179,11 @@ router.post(['/login','/ca/login'], async (req, res) => {
           ${user.id}, ${verifiedAuthUserId || user.id}, ${targetEmpId}, ${user.full_name},
           ${String(user.email).toLowerCase()}, ${localHash}, 'FOUNDER', 'Global', 'ACTIVE'
         )
-        ON CONFLICT (email) DO UPDATE SET
-          auth_user_id = COALESCE(internal_users.auth_user_id, EXCLUDED.auth_user_id),
-          password_hash = EXCLUDED.password_hash,
-          role = 'FOUNDER',
-          status = 'ACTIVE',
-          updated_at = NOW()
+        ON CONFLICT (email) DO NOTHING
         RETURNING id, auth_user_id, employee_id, full_name, email, phone,
                   role, manager_id, territory, status, token_version
       `;
+      if (!user) return res.status(401).json({ error: 'Credentials changed. Please sign in again.' });
     }
 
     // Fetch assigned schools
@@ -196,13 +199,19 @@ router.post(['/login','/ca/login'], async (req, res) => {
     `;
     const assignedSchoolIds = schoolRows.map((r) => Number(r.school_id));
 
-    // Update last_login
-    await sql`UPDATE internal_users SET last_login = NOW() WHERE id = ${user.id}`;
-
-    const session = await createSession(user, {
+    const sessionContext = {
       ipAddress: req.ip,
       userAgent: req.headers['user-agent'],
+    };
+    const session = await sql.begin(async (tx) => {
+      const [activeUser] = await tx`
+        UPDATE internal_users SET last_login = NOW()
+        WHERE id = ${user.id} AND status = 'ACTIVE' AND token_version = ${user.token_version}
+        RETURNING id
+      `;
+      return activeUser ? createSession(user, sessionContext, tx) : null;
     });
+    if (!session) return res.status(401).json({ error: 'Credentials changed. Please sign in again.' });
 
     // Record login audit log
     await logAudit({
@@ -337,41 +346,93 @@ router.post('/logout', authenticateUser, async (req, res) => {
 // POST /api/super-admin/auth/change-password
 router.post('/change-password', authenticateUser, async (req, res) => {
   try {
-    const { newPassword } = req.body;
-    if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 256) {
-      return res.status(400).json({ error: 'Password must be at least 8 characters' });
+    const { currentPassword, newPassword } = req.body || {};
+    const { user } = req;
+    const isCA = caRoles.includes(user.role);
+    const minLength = isCA ? 12 : 8;
+    if (typeof newPassword !== 'string' || newPassword.length < minLength || newPassword.length > 256) {
+      return res.status(400).json({ error: `Use a new password of ${minLength}–256 characters.` });
     }
 
-    if([ROLES.CA,ROLES.CA_LEAD].includes(req.user.role)&&(typeof newPassword!=='string'||newPassword.length<12||newPassword.length>256))return res.status(400).json({error:'CA passwords must contain 12–256 characters'});
-    const newHash = hashPassword(newPassword);
-    if([ROLES.CA,ROLES.CA_LEAD].includes(req.user.role)){await sql`UPDATE internal_users SET password_hash=${newHash},must_change_password=false,token_version=token_version+1,updated_at=now() WHERE id=${req.user.id}`;}else await sql`
-      UPDATE internal_users
-      SET password_hash = ${newHash}, updated_at = NOW()
-      WHERE id = ${req.user.id}
-    `;
-
-    // Also update Supabase auth user if exists
-    try {
-      if(![ROLES.CA,ROLES.CA_LEAD].includes(req.user.role))await schoolSupabaseAdmin.auth.admin.updateUserById(req.user.authUserId || req.user.id, { password: newPassword });
-    } catch {
-      // ignore
+    if (user.legacyDirectory) {
+      return res.status(409).json({ error: 'Sign in through the SuperAdmin login page before changing your password.' });
     }
+    const checkPassword = async (tx, account) => {
+      const authUserId = isCA || account.password_hash ? null : account.auth_user_id;
+      if (!(isCA && account.must_change_password)) {
+        // Older consoles omit the current password. Accept a recent sign-in
+        // from the server's session record, never a client-supplied timestamp.
+        if (currentPassword === undefined && user.sessionId) {
+          const [recent] = await tx`
+            SELECT id FROM internal_user_sessions
+            WHERE id = ${user.sessionId} AND user_id = ${user.id}
+              AND revoked_at IS NULL AND expires_at > now()
+              AND created_at >= now() - interval '5 minutes'
+          `;
+          if (recent) {
+            return verifyPassword(newPassword, account.password_hash)
+              ? { status: 400, error: 'Choose a password different from your current one.' }
+              : null;
+          }
+          return { status: 400, error: 'Enter your current password, or sign out and sign in again before changing it.' };
+        }
+        if (typeof currentPassword !== 'string' || !currentPassword || currentPassword.length > 256) {
+          return { status: 400, error: 'Enter your current password.' };
+        }
+        let valid = verifyPassword(currentPassword, account.password_hash);
+        if (!valid && authUserId && !await isSchoolAuthIdentity(tx, authUserId)) {
+          const { data, error } = await schoolSupabase.auth.signInWithPassword({ email: user.email, password: currentPassword });
+          if (error?.status >= 500) return { status: 502, error: 'Password verification is temporarily unavailable.' };
+          valid = !error && data?.user?.id === authUserId;
+        }
+        if (!valid) return { status: 403, error: 'Current password is incorrect.' };
+      }
+
+      if (currentPassword === newPassword || verifyPassword(newPassword, account.password_hash)) {
+        return { status: 400, error: 'Choose a password different from your current one.' };
+      }
+      return null;
+    };
+
+    const failure = await sql.begin(async (tx) => {
+        const [account] = await tx`
+          SELECT auth_user_id, password_hash, token_version, role, status,
+                 COALESCE((to_jsonb(internal_users)->>'must_change_password')::boolean, false) AS must_change_password
+          FROM internal_users WHERE id = ${user.id} FOR UPDATE
+        `;
+        if (!account || account.status !== 'ACTIVE' || account.role.toUpperCase() !== user.role ||
+            account.token_version !== req.authenticatedTokenVersion) {
+          return { status: 401, error: 'Session was invalidated. Please sign in again.' };
+        }
+        const error = await checkPassword(tx, account);
+        if (error) return error;
+
+        const newHash = hashPassword(newPassword);
+        await tx`
+          UPDATE internal_users SET password_hash = ${newHash}, token_version = token_version + 1, updated_at = NOW()
+          WHERE id = ${user.id}
+        `;
+        if (isCA && account.must_change_password) {
+          await tx`UPDATE internal_users SET must_change_password = false WHERE id = ${user.id}`;
+        }
+        await revokeAllUserSessions(user.id, tx);
+        return null;
+      });
+    if (failure) return res.status(failure.status).json({ error: failure.error });
 
     await logAudit({
-      userId: req.user.id,
+      userId: user.id,
       action: 'PASSWORD_RESET',
       entity: 'USER',
-      entityId: req.user.id,
+      entityId: user.id,
       details: { selfReset: true },
       ipAddress: req.ip,
       userAgent: req.headers['user-agent'],
     });
 
-    await revokeAllUserSessions(req.user.id);
-
     return sendResponse(res, 200, { success: true, message: 'Password changed successfully' });
   } catch (err) {
-    console.error('Error changing password:', err);
+    console.error('Error changing password:', err.code || err.name);
     return res.status(500).json({ error: 'Failed to change password' });
   }
 });

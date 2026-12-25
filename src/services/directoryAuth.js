@@ -5,6 +5,15 @@ function normalizeEmail(email) {
   return norm || MISSING_EMAIL;
 }
 
+async function isSchoolAuthIdentity(sql, userId) {
+  if (!userId) return false;
+  // Older standalone installs may have only the platform directory.
+  const [schema] = await sql`SELECT to_regclass('public.users') IS NOT NULL AS installed`;
+  if (!schema.installed) return false;
+  const [row] = await sql`SELECT EXISTS (SELECT 1 FROM public.users WHERE id = ${userId}) AS school_account`;
+  return row.school_account;
+}
+
 /**
  * Request authorization binds only to the token subject.
  * An email match can identify an unbound founder invite. It cannot select a
@@ -90,6 +99,7 @@ async function claimUnboundFounder(sql, founderId, userId) {
 
 module.exports = {
   normalizeEmail,
+  isSchoolAuthIdentity,
   resolveRequestActor,
   claimUnusedSuperAdminByEmail,
   claimUnboundFounder,

@@ -231,3 +231,35 @@ test('engineers and leads can receive only the original employee briefs in Team 
   assert.equal((await f.call('englead', '?mine=1')).rows[0].external_id, 'SI01');
   await f.call('engdev', '/' + find('SI01').id, undefined, 404);
 });
+
+test('QA, deployment and technical support can receive employee briefs within their product scope', async () => {
+  const qa = await create('qa-automation', 'QA', f.users.admin);
+  const deploy = await create('build-release', 'DEPLOYMENT_MANAGER', f.users.admin);
+  const support = await create('application-support', 'TECHNICAL_SUPPORT', f.users.admin);
+  const cases = [['qa-automation', qa], ['build-release', deploy], ['application-support', support]];
+  for (const [name, account] of cases) {
+    assert.equal((await f.call(name)).count, 0);
+    await f.call('admin', '/access', {
+      user_id: account.id, workforce: 'employee', products: ['SchoolIMS'], teams: [], team: 'Engineering',
+    });
+  }
+
+  for (const [name, account] of cases) {
+    const { rows } = await f.call('admin', '/employee-options/' + account.id);
+    assert.ok(rows.some((task) => task.product !== 'SchoolIMS' && task.unavailable));
+    const task = rows.find((row) => row.product === 'SchoolIMS' && !row.unavailable);
+    assert.ok(task, name + ' can receive a SchoolIMS task');
+    const reviewer = account.id === qa.id ? f.users.reviewer : qa.id;
+    const input = {
+      employee_id: account.id,
+      rows: [{ id: task.id, version: task.version, owner_id: account.id, reviewer_id: reviewer }],
+    };
+    const preview = await f.call('admin', '/assign/preview', input);
+    assert.deepEqual(preview.rows[0].errors, []);
+    await f.call('admin', '/assign/confirm', { ...input, token: preview.token });
+    const mine = await f.call(name, '?mine=1');
+    assert.deepEqual(mine.rows.map((row) => row.id), [task.id]);
+    await f.call(name, '/workload', undefined, 403);
+    if (reviewer === qa.id) assert.equal((await f.call('qa-automation', '/' + task.id)).review, true);
+  }
+});

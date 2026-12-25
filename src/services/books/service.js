@@ -476,10 +476,10 @@ function createBooksService(db) {
           LEFT JOIN(SELECT settles_invoice_id,sum(total_amount) paid FROM billing_documents WHERE status='issued' GROUP BY settles_invoice_id)p ON p.settles_invoice_id=b.id
           WHERE b.status='issued' AND b.document_type='tax_invoice' AND b.total_amount>COALESCE(p.paid,0)
           UNION ALL
-          SELECT e.id,'Expense · ' || e.title,'bill',COALESCE(e.expense_date,(e.created_at AT TIME ZONE 'Asia/Kolkata')::date),NULL::date,
+          SELECT e.id,'Expense · ' || e.title,'bill',e.expense_date,NULL::date,
             e.title,round(e.amount*100)::bigint,'current','expense'
-          FROM expenses e JOIN books_finance_links l ON l.source_type='expense' AND l.source_id=e.id AND l.component='accrual' AND l.state='posted'
-          WHERE e.status='APPROVED' AND e.paid_at IS NULL AND e.school_id IS NULL
+          FROM public.company_expenses e JOIN books_finance_links l ON l.source_type='expense' AND l.source_id=e.id AND l.component='accrual' AND l.state='posted'
+          WHERE e.status='APPROVED' AND e.paid_at IS NULL
           UNION ALL
           SELECT p.id,'Payroll · ' || p.payroll_month || '/' || p.payroll_year,'bill',
             (make_date(p.payroll_year,p.payroll_month,1)+interval '1 month - 1 day')::date,NULL::date,
