@@ -82,7 +82,10 @@ function listing(c, q, download = false) {
     count: rows.length,
     page,
     size,
-    rows: rows.slice((page - 1) * size, page * size).map((t) => c.present(t)),
+    rows: rows.slice((page - 1) * size, page * size).map((t) => ({
+      ...c.present(t),
+      available_owner_ids: assignment.ownerOptions(c, t),
+    })),
     settings: c.settings,
     me: c.me.id,
     products,

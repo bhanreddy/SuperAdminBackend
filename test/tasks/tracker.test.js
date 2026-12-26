@@ -20,7 +20,7 @@ async function act(k, name, action, data = {}, status = 200) {
 }
 async function assign(k, owner = 'intern', reviewer = 'reviewer', name = 'admin', extra = {}) {
   const t = await get(k);
-  const rows = [{ id: t.id, version: t.version, owner_id: users[owner], reviewer_id: users[reviewer], ...extra }];
+  const rows = [{ id: t.id, version: t.version, owner_id: users[owner], reviewer_id: reviewer ? users[reviewer] : null, ...extra }];
   const p = await call(name, '/assign/preview', { rows });
   assert.deepEqual(p.rows[0].errors, []);
   const b = { rows, token: p.token };
@@ -38,6 +38,9 @@ test('empty, real import, all dashboard counts, P0 hours and safe retries', asyn
     all[row.external_id] = row.id;
     assert.equal(row.owner_id, null);
     assert.equal(row.reviewer_id, null);
+    assert.ok(row.available_owner_ids.includes(users.intern));
+    assert.ok(row.available_owner_ids.includes(users.employee));
+    assert.ok(!row.available_owner_ids.includes(users.outside));
     assert.equal(row.due_on, null);
   }
   const employee = await call('admin', '?workforce=employee&size=100');
@@ -314,6 +317,35 @@ test('mounted SuperAdmin router uses actual sessions and checks company membersh
     .set('Authorization', 'Bearer ' + token)
     .expect(403);
   await f.sql`INSERT INTO collaboration_organization_members(organization_id,user_id) VALUES(${f.org},${users.intern})`;
+});
+test('list assignment restricts owners by scope and allows planning a parked task without starting it', async () => {
+  const task = async (name) => (await call(name, '?q=SI26')).rows.find((t) => t.external_id === 'SI26');
+  await call('admin', '/access', {
+    user_id: users.unrelated, workforce: 'employee', products: ['Medical POS'], teams: [],
+  });
+  const parked = await task('admin');
+  assert.equal(parked.stage, 'parked');
+  assert.ok(!parked.available_owner_ids.includes(users.unrelated));
+  const preview = (changes) => call('admin', '/assign/preview', {
+    rows: [{ id: parked.id, version: parked.version, owner_id: users.intern, ...changes }],
+  });
+  assert.ok((await preview({ owner_id: users.unrelated })).rows[0].errors.length);
+  assert.ok((await preview({ reviewer_id: users.reviewer })).rows[0].errors.length);
+  await assign('SI26', 'intern', null);
+  const assigned = await task('admin');
+  assert.equal(assigned.active, false);
+  assert.equal(assigned.owner_id, users.intern);
+  assert.ok(!assigned.available_owner_ids.includes(users.intern));
+  assert.equal((await task('intern')).available_owner_ids, undefined);
+  await act('SI26', 'intern', 'start', {}, 403);
+  await assign('SI26', 'employee', null);
+  const changed = await task('admin');
+  assert.equal(changed.owner_id, users.employee);
+  assert.equal(changed.stage, 'parked');
+  assert.equal(await task('intern'), undefined);
+  await act('SI26', 'admin', 'archive', { reason: 'Test archive' });
+  assert.equal((await task('admin')).available_owner_ids, undefined);
+  await act('SI26', 'admin', 'restore', { reason: 'Restore fixture' });
 });
 test('account grants, exact capacity period, historical contributors, stale writes and deadline deduplication', async () => {
   await call('admin', '/access', {

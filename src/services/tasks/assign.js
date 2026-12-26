@@ -73,17 +73,29 @@ function period(c, q) {
   check(from <= to, 'End date precedes start date');
   return { from, to };
 }
+function reachable(me, p) {
+  return (
+    can(me, 'admin') ||
+    me.id === p.id ||
+    me.products.some((k) => p.products.includes(k) || can(p, 'admin')) ||
+    me.teams.some((k) => p.teams.includes(k) || can(p, 'admin'))
+  );
+}
+function canChangeOwner(t) {
+  return !t.archived && (t.active || t.stage === 'parked') && !t.valid && t.stage !== 'in_review';
+}
+function ownerOptions(c, t) {
+  if (!manages(c.me, t) || !canChangeOwner(t)) return undefined;
+  return c.directory
+    .filter((p) => p.id !== t.owner_id && p.id !== t.reviewer_id && reachable(c.me, p) && eligible(p, t, 'contribute'))
+    .map((p) => p.id);
+}
 async function workload(c, q, proposed = new Map()) {
   const { tx, me, org } = c,
     { from, to } = period(c, q);
   const caps =
     await tx`SELECT user_id,hours::float AS hours FROM work_capacity WHERE org=${org} AND start_on=${from} AND end_on=${to}`;
-  const reachable = (p) =>
-    can(me, 'admin') ||
-    me.id === p.id ||
-    me.products.some((k) => p.products.includes(k) || can(p, 'admin')) ||
-    me.teams.some((k) => p.teams.includes(k) || can(p, 'admin'));
-  const people = c.directory.filter(reachable).map((p) => {
+  const people = c.directory.filter((p) => reachable(me, p)).map((p) => {
     const assigned = c.tasks.filter(
       (t) =>
         t.active &&
@@ -219,7 +231,18 @@ async function preview(c, b) {
       if (reason) errors.push(reason);
     }
     if (t.version !== input.version) errors.push('Stale version');
-    if (!t.active || t.valid || t.stage === 'in_review') errors.push('Reactivate, return or reopen first');
+    if (!canChangeOwner(t)) errors.push('Restore, return or reopen first');
+    if (t.stage === 'parked') {
+      // A single owner can be planned without reactivating work or changing its other assignments.
+      const remaining = t.collaborators.filter((id) => id !== owner_id);
+      if (
+        b.rows.length !== 1 || owner_id === t.owner_id || reviewer_id !== t.reviewer_id ||
+        due_on !== t.due_on || collaborators.length !== remaining.length ||
+        remaining.some((id) => !collaborators.includes(id))
+      )
+        errors.push('Reactivate before making other assignment changes');
+      warnings.push('This task will stay parked until reactivated');
+    }
     if (!eligible(owner, t, 'contribute')) errors.push('Owner unavailable or missing access');
     if (collaborators.some((id) => id === owner_id || !eligible(c.people.get(id), t, 'contribute')))
       errors.push('Invalid collaborator');
@@ -331,4 +354,4 @@ async function assign(c, b) {
   )})`;
   return result;
 }
-module.exports = { workload, preview, assign, access, briefOptions };
+module.exports = { workload, preview, assign, access, briefOptions, ownerOptions };
